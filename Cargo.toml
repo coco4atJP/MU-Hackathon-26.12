@@ -1,0 +1,5 @@
+[package]
+name = "mu-hackathon-26-12"
+version = "0.1.0"
+edition = "2024"
+publish = false
