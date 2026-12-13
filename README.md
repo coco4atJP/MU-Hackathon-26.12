@@ -62,6 +62,8 @@ cargo run --locked -- board --source-log /path/to/run-id/board.jsonl --follow
 
 ## 検証
 
+チームでの作業分担とPRの出し方は [開発ガイド](CONTRIBUTING.md) を参照。
+
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
