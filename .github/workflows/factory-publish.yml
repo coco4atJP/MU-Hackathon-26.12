@@ -109,7 +109,8 @@ jobs:
           done
           test "$(cat commit.txt)" = "$SOURCE_SHA"
           test "$(cat version.txt)" = "$VERSION"
-          printf '%s  %s\n' "$DIGEST" "$asset" | sha256sum --check --strict
+          checksum=$(shasum -a 256 "$asset")
+          test "${checksum%% *}" = "$DIGEST"
           [[ "$CANDIDATE_RUN" =~ ^[0-9]+$ ]]
           notes="Factory candidate run $GH_REPO/$CANDIDATE_RUN; tag $VERSION; commit $SOURCE_SHA; SHA-256 $DIGEST."
           load_release() {

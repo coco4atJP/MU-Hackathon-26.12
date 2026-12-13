@@ -4,6 +4,8 @@
 
 ## ローカルで試す
 
+動作確認の対象は **Ubuntu 24.04（x86_64）** と **macOS 15（Apple Silicon）** です。Macではローカルでソースからビルドして起動します。VMでの `systemd` 常駐・LAN向け運用と、GitHub Releases向けのビルド済み配布物は、引き続きLinux向けです。
+
 Rust stable と C コンパイラ（同梱 SQLite のビルド用）が必要です。実行時に Python やモデルの API キーは要りません。
 
 ```sh
@@ -71,8 +73,13 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --locked
 cargo test --locked
-node --test tests/*.test.mjs  # ブラウザ用JSアダプタのみ
+node --test tests/*.test.mjs
+node tests/observation-smoke.mjs
+bash tests/pilot-service-smoke.sh "$PWD/target/debug/factory"
+python3 tests/release-workflow-smoke.py
 ```
+
+上記は両OSのCIで実行します。スモークテストには Git、Node.js、Python 3、`jq`、`shasum` が必要です。LAN境界テストは、テスト用アドレスを追加できる隔離されたLinuxランナーでのみ実行します。
 
 ## 報告から修正・検証・マージまで
 
