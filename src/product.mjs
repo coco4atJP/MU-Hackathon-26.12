@@ -18,4 +18,16 @@ if (!Object.hasOwn(ports, "save")) {
   document.getElementById("signal-blocked").addEventListener("click", () => observer.blocked("save"));
 }
 
-mountTesterCapture(document.getElementById("tester-capture"));
+const testerContainer = document.getElementById("tester-capture");
+const testerPanel = testerContainer.closest("details");
+let unmountTester;
+function toggleTesterPanel() {
+  if (testerPanel.open) {
+    unmountTester ??= mountTesterCapture(testerContainer);
+  } else {
+    unmountTester?.();
+    unmountTester = undefined;
+  }
+}
+testerPanel.addEventListener("toggle", toggleTesterPanel);
+toggleTesterPanel();
