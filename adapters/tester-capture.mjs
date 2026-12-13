@@ -29,6 +29,7 @@ export function createTesterCapture({
   cancel = globalThis.clearTimeout.bind(globalThis),
   now = elapsedClock(),
   onUpdate = () => {},
+  onClip = null,
 } = {}) {
   const limits = CAPTURE_LIMITS;
   const supported = Boolean(media?.getDisplayMedia && Recorder && Stream);
@@ -73,6 +74,7 @@ export function createTesterCapture({
     const s = session;
     session = null;
     if (s) {
+      s.abort.abort();
       cancel(s.deadlineTimer);
       cancel(s.nextTimer);
       discardClip(s);
@@ -135,6 +137,18 @@ export function createTesterCapture({
         const expiresAt = startedAt + limits.ttlMs;
         if (clip.bytes > 0 && now() < expiresAt && now() - startedAt <= limits.clipMs + MAX_LATE_MS) {
           const blob = new Blob(clip.chunks, { type: recorder.mimeType || clip.chunks[0].type });
+          if (onClip) {
+            clip.chunks.length = 0;
+            update("uploading");
+            void Promise.resolve().then(() => onClip({ blob, signal: s.abort.signal })).then(() => {
+              if (session !== s) return;
+              s.nextTimer = schedule(() => takeClip(s), Math.max(0, startedAt + limits.intervalMs - now()));
+              update("waiting");
+            }).catch(() => {
+              if (session === s) stop("upload-error");
+            });
+            return;
+          }
           prune();
           ring.push({ id: ++sequence, blob, size: blob.size, expiresAt, mic: Boolean(s.mic) });
           ring = ring.slice(-limits.maxClips);
@@ -182,7 +196,7 @@ export function createTesterCapture({
     if (session) return false; // including a picker already open
     if (!supported) { update("unsupported"); return false; }
     if (mic === true && !media.getUserMedia) { update("unsupported"); return false; }
-    const s = { tracks: [], ended: () => { if (session === s) stop("ended"); } };
+    const s = { abort: new AbortController(), tracks: [], ended: () => { if (session === s) stop("ended"); } };
     session = s;
     ring = [];
     cancel(expiry);
@@ -234,11 +248,39 @@ const PHASE = {
   "tab-only": "対象のブラウザタブだけを選び直してください",
   "permission-error": "画面またはマイクへの許可が得られませんでした",
   ended: "共有終了・画面切替・処理の遅延により停止しました",
+  uploading: "サーバーへクリップを送信中", "upload-error": "クリップが送れなかったため収録を停止しました",
   limit: "5分で収録を停止しました", oversize: "記録サイズの上限に達したため停止しました",
   error: "収録できなかったため停止しました", unsupported: "このブラウザでは収録できません",
 };
 
-export function mountTesterCapture(container) {
+export function createTesterClipUploader({ endpoint, baseURL = globalThis.location?.href,
+  fetcher = globalThis.fetch?.bind(globalThis), newId = () => globalThis.crypto.randomUUID() } = {}) {
+  if (typeof endpoint !== "string" || !endpoint) throw new TypeError("set a tester upload route");
+  const base = new URL(baseURL);
+  const url = new URL(endpoint, base);
+  if (!["https:", "http:"].includes(base.protocol) || url.origin !== base.origin || url.username ||
+      url.password || url.search || url.hash || typeof fetcher !== "function") {
+    throw new TypeError("use a first-party same-origin tester upload route");
+  }
+  return async ({ blob, signal }) => {
+    const mime = blob.type.split(";")[0].toLowerCase();
+    if (!["video/webm", "video/mp4"].includes(mime) || blob.size > CAPTURE_LIMITS.maxClipBytes) {
+      throw new Error("unsupported tester clip");
+    }
+    const response = await fetcher(url.href, {
+      method: "POST", credentials: "same-origin", mode: "same-origin", redirect: "error",
+      referrerPolicy: "no-referrer",
+      headers: { "content-type": mime, "x-factory-clip": newId() },
+      body: blob,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+    });
+    if (response.status !== 202 || (await response.json()).accepted !== true) {
+      throw new Error("tester clip upload failed");
+    }
+  };
+}
+
+export function mountTesterCapture(container, { endpoint } = {}) {
   const doc = container.ownerDocument;
   const win = doc.defaultView;
   const panel = doc.createElement("section");
@@ -255,7 +297,10 @@ export function mountTesterCapture(container) {
   };
   make("h2", "テスター用・短時間収録");
   make("p", "このテストタブだけを選んでください。個人情報・他の人の会話・通知は録らないでください。");
-  make("p", "30秒ごとに10秒だけ録画。未保存の記録は端末内で開始から60秒以内に消えます。サーバーには送りません。");
+  const onClip = endpoint ? createTesterClipUploader({ endpoint }) : null;
+  make("p", onClip
+    ? "30秒ごとに10秒だけ録画し、完成したクリップは同じサービスのサーバーに送ります。Issue化後または保存期限に削除します。"
+    : "ローカルデモ：30秒ごとに10秒だけ録画。未保存の記録は端末内で開始から60秒以内に消えます。サーバーには送りません。");
   const label = make("label");
   const mic = make("input", "", label);
   mic.type = "checkbox";
@@ -265,6 +310,7 @@ export function mountTesterCapture(container) {
   const begin = button("このテストタブの収録を始める", controls);
   const end = button("停止", controls);
   const clear = button("停止して全部消す", controls);
+  if (onClip) clear.hidden = true;
   const state = make("p");
   state.setAttribute("role", "status");
   const list = make("div");
@@ -315,7 +361,7 @@ export function mountTesterCapture(container) {
       });
     }
   }
-  const capture = createTesterCapture({ onUpdate: update });
+  const capture = createTesterCapture({ onUpdate: update, onClip });
   begin.addEventListener("click", () => { if (!doc.hidden) void capture.start({ mic: mic.checked }); });
   end.addEventListener("click", capture.stop);
   clear.addEventListener("click", capture.clear);

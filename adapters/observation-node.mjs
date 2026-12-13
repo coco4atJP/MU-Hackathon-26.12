@@ -86,6 +86,12 @@ export function createLocalRuntimeObserver(options) {
   };
 }
 
+// Server-side only. The stable clip ID makes a retry safe after an interrupted delete.
+export function createLocalTesterIssueSink(options) {
+  const accept = createCliSink(options, "observe-tester");
+  return ({ id, port, reason }) => accept(JSON.stringify({ id, port, reason }));
+}
+
 function createCliSink({ binary, database, manifest, maxInflight = 4 }, command) {
   if (![binary, database, manifest].every(p => typeof p === "string" && isAbsolute(p)) ||
       !Number.isInteger(maxInflight) || maxInflight < 1 || maxInflight > 16) {

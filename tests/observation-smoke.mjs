@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
-import { createObservationRoute, createLocalObservationSink, createLocalRuntimeObserver } from "../adapters/observation-node.mjs";
+import { createObservationRoute, createLocalObservationSink, createLocalRuntimeObserver, createLocalTesterIssueSink } from "../adapters/observation-node.mjs";
+import { createTesterMediaInbox } from "../adapters/tester-media-node.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "factory-observation-"));
 let daemon;
@@ -71,6 +72,32 @@ try {
   const event = withRuntime.find(x => x.code === "save-timeout");
   assert.equal(event.evidence, 2);
   assert(event.evidence_ids.every(x => x.startsWith("runtime-")));
+  const inboxDir = join(root, "media");
+  const inbox = createTesterMediaInbox({ directory: inboxDir });
+  try {
+    const upload = inbox.makeRoute({ origin, authorize: (req) => req.headers.get("x-test-session") === "fixture" });
+    const clipId = "12345678-1234-1234-1234-123456789abf";
+    const clip = new Blob([Uint8Array.of(0x1a,0x45,0xdf,0xa3,0,1)], {type:"video/webm"});
+    const request = new Request(origin + "/tester/clips", {
+      method: "POST",
+      headers: {origin, "x-test-session": "fixture", "x-factory-clip":clipId},
+      body: clip,
+    });
+    assert.equal((await upload(request)).status, 202);
+    const createIssue = createLocalTesterIssueSink({ binary, database, manifest });
+    const result = await inbox.processNext({
+      analyze: async () => ({port:"general",reason:"navigation-confusing"}),
+      createIssue,
+    });
+    assert.equal(result.state, "complete");
+    const all = await waitForIssues(4);
+    const testerIssue = all.find(x => x.id === result.issueId);
+    assert.deepEqual(testerIssue.evidence_ids, ["tester-" + clipId]);
+    const { readdirSync } = await import("node:fs");
+    assert.deepEqual(readdirSync(inboxDir), []);
+  } finally {
+    inbox.close();
+  }
   console.log("Node product route -> Rust observe -> SQLite: passed");
 } finally {
   if (daemon) {

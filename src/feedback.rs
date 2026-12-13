@@ -203,3 +203,33 @@ pub fn observe_runtime(
     t.commit()?;
     Ok(json!({"accepted":true,"duplicate":!added}))
 }
+
+/// Receives the structured result of server-side review, never the recording.
+pub fn observe_tester(c: &mut Connection, m: &Manifest, f: Feedback) -> Result<Value> {
+    validate_id(&f.id)?;
+    let p = m
+        .ports
+        .get(&f.port)
+        .filter(|p| p.reasons.contains_key(&f.reason))
+        .context("tester finding not allowed")?;
+    let id = format!("tester-{}", f.id);
+    let t = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    bind_product(&t, &m.product)?;
+    let added = put(
+        &t,
+        &Event {
+            event_id: id.clone(),
+            source: "tester".into(),
+            area: p.area.clone(),
+            code: f.reason,
+        },
+    )?;
+    t.commit()?;
+    // A crash before projection does not yield a receipt; resubmitting the same ID is safe.
+    crate::core::sync(c)?;
+    let issue_id: String = c.query_row(
+        "SELECT f.id FROM factory_issues f, json_each(f.evidence_ids) e WHERE e.value=? AND f.state!='inactive'",
+        [&id], |row| row.get(0),
+    )?;
+    Ok(json!({"accepted": true, "duplicate": !added, "issue_id": issue_id}))
+}

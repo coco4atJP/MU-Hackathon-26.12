@@ -23,7 +23,7 @@ impl Event {
                 .all(|s| token(s))
                 && matches!(
                     self.source.as_str(),
-                    "runtime" | "human" | "interaction" | "review"
+                    "runtime" | "human" | "interaction" | "review" | "tester"
                 )
                 && (self.source != "interaction"
                     || matches!(self.code.as_str(), "repeated-press" | "blocked-action")),

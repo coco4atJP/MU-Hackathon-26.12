@@ -40,6 +40,10 @@ enum Action {
         #[arg(long)]
         manifest: PathBuf,
     },
+    ObserveTester {
+        #[arg(long)]
+        manifest: PathBuf,
+    },
     ObserveRuntime {
         #[arg(long)]
         manifest: PathBuf,
@@ -175,6 +179,11 @@ fn run(cli: Cli) -> Result<Option<Value>> {
             let manifest = feedback::load(&manifest)?;
             let input = core::read_json(io::stdin().lock(), 1024)?;
             feedback::observe(&mut open()?, &manifest, input)?
+        }
+        Action::ObserveTester { manifest } => {
+            let manifest = feedback::load(&manifest)?;
+            let input = core::read_json(io::stdin().lock(), 1024)?;
+            feedback::observe_tester(&mut open()?, &manifest, input)?
         }
         Action::ObserveRuntime { manifest } => {
             let manifest = feedback::load(&manifest)?;

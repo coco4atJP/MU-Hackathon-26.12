@@ -77,7 +77,7 @@ pub(super) fn analyze(c: &Connection, policy: Policy) -> Result<Analysis> {
             code: policy.normalize(&code).to_owned(),
         };
         let evidence = groups.entry(key).or_default();
-        evidence.human |= source == "human";
+        evidence.human |= matches!(source.as_str(), "human" | "tester");
         evidence.ids.push(id);
     }
     let proposals = aliases
