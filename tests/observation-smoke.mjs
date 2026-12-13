@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
-import { createObservationRoute, createLocalObservationSink } from "../adapters/observation-node.mjs";
+import { createObservationRoute, createLocalObservationSink, createLocalRuntimeObserver } from "../adapters/observation-node.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "factory-observation-"));
 let daemon;
@@ -60,6 +60,17 @@ try {
   assert.equal(friction.code, "blocked-action");
   assert.equal(friction.state, "investigate");
   assert.equal(friction.evidence, 2);
+  const runtime = createLocalRuntimeObserver({ binary, database, manifest });
+  assert.equal((await send({ kind: "runtime", id, port: "save", code: "save-timeout" })).status, 422);
+  assert.equal(await runtime({ id, port: "save", code: "secret-stack" }), false);
+  assert.equal(await runtime({ id, port: "export", code: "save-timeout" }), false);
+  assert.equal(await runtime({ id, port: "save", code: "save-timeout" }), true);
+  assert.equal(await runtime({ id, port: "save", code: "save-timeout" }), true);
+  assert.equal(await runtime({ id: second.id, port: "save", code: "save-timeout" }), true);
+  const withRuntime = await waitForIssues(3);
+  const event = withRuntime.find(x => x.code === "save-timeout");
+  assert.equal(event.evidence, 2);
+  assert(event.evidence_ids.every(x => x.startsWith("runtime-")));
   console.log("Node product route -> Rust observe -> SQLite: passed");
 } finally {
   if (daemon) {

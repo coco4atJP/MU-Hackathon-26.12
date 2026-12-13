@@ -70,7 +70,23 @@ export function createObservationRoute({ origin, authorize, accept }) {
   };
 }
 
-export function createLocalObservationSink({ binary, database, manifest, maxInflight = 4 }) {
+export function createLocalObservationSink(options) {
+  return createCliSink(options, "observe");
+}
+
+// Called only inside trusted product server code; never mount this as a web handler.
+export function createLocalRuntimeObserver(options) {
+  const accept = createCliSink(options, "observe-runtime");
+  return async function recordRuntime({ id, port, code }) {
+    try {
+      return (await accept(JSON.stringify({ id, port, code }))).accepted === true;
+    } catch {
+      return false; // Observation failure must not change the product outcome.
+    }
+  };
+}
+
+function createCliSink({ binary, database, manifest, maxInflight = 4 }, command) {
   if (![binary, database, manifest].every(p => typeof p === "string" && isAbsolute(p)) ||
       !Number.isInteger(maxInflight) || maxInflight < 1 || maxInflight > 16) {
     throw new TypeError("configure absolute Factory paths and a bounded worker count");
@@ -83,7 +99,7 @@ export function createLocalObservationSink({ binary, database, manifest, maxInfl
     inflight++;
     try {
       return await new Promise((resolve, reject) => {
-        const child = spawn(binary, ["--db", database, "observe", "--manifest", manifest], {
+        const child = spawn(binary, ["--db", database, command, "--manifest", manifest], {
           shell: false, env: {}, stdio: ["pipe", "pipe", "ignore"], timeout: 6500, killSignal: "SIGKILL",
         });
         let output = "";

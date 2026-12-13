@@ -10,6 +10,8 @@ use std::{collections::BTreeMap, io::Read, path::Path};
 pub struct Manifest {
     pub product: String,
     pub ports: BTreeMap<String, Port>,
+    #[serde(default)]
+    pub runtime: BTreeMap<String, Vec<String>>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +46,19 @@ pub fn parse(raw: &str) -> Result<Manifest> {
                 && (1..=12).contains(&p.reasons.len())
                 && p.reasons.iter().all(|(k, v)| token(k) && label(v)),
             "invalid feedback port"
+        );
+    }
+    for (port, codes) in &m.runtime {
+        ensure!(
+            m.ports.contains_key(port)
+                && (1..=16).contains(&codes.len())
+                && codes.iter().all(|code| token(code))
+                && codes
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == codes.len(),
+            "invalid runtime observation allowlist"
         );
     }
     Ok(m)
@@ -152,4 +167,39 @@ pub fn observe(c: &mut Connection, m: &Manifest, input: Observation) -> Result<V
             Ok(json!({"accepted":true,"duplicate":!added}))
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeObservation {
+    pub id: String,
+    pub port: String,
+    pub code: String,
+}
+
+/// For trusted product-server instrumentation only; the browser route cannot assign this source.
+pub fn observe_runtime(
+    c: &mut Connection,
+    m: &Manifest,
+    input: RuntimeObservation,
+) -> Result<Value> {
+    validate_id(&input.id)?;
+    let port = m.ports.get(&input.port).context("unknown runtime port")?;
+    ensure!(
+        m.runtime
+            .get(&input.port)
+            .is_some_and(|codes| codes.contains(&input.code)),
+        "runtime code not allowed for port"
+    );
+    let event = Event {
+        event_id: format!("runtime-{}", input.id),
+        source: "runtime".into(),
+        area: port.area.clone(),
+        code: input.code,
+    };
+    let t = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    bind_product(&t, &m.product)?;
+    let added = put(&t, &event)?;
+    t.commit()?;
+    Ok(json!({"accepted":true,"duplicate":!added}))
 }

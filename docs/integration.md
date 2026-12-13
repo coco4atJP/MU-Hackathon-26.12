@@ -91,3 +91,17 @@ cargo run --locked -- --db factory-rust.sqlite3 dashboard
 [報告デモ](http://127.0.0.1:8790/)で「保存できなかった」を1回送ると、[ダッシュボード](http://127.0.0.1:8787/)に分類待ちが出る。同意欄を有効にして操作不能のテストを2秒以上空けて2回押すと、別枠の「要調査」になる。操作シグナルは製品の不具合を確定する根拠ではない。デモのサーバーはループバック専用で、製品の認証は模倣しない。
 
 実装の確認には `cargo build --locked && node tests/observation-smoke.mjs`。Nodeの受け口から実際のRust CLIとSQLiteに通し、製品報告・操作シグナルが別のIssue候補になることを確認する。
+
+## さらに観測窓口を広げる
+
+- **人からの報告:** マニフェストに画面別の窓口を追加できる。付属例には「保存」「書き出し」に加え、操作の分かりづらさ・遅さ・機能要望などの全体窓口を含めた。自分の設定を `factory feedback-demo --manifest ./my-product.toml` で試せる。
+- **製品のサーバー側で分かる失敗:** マニフェストの `[runtime]` に窓口別コードを登録し、アプリの決まった失敗分岐からだけ送る。生ログ、例外メッセージ、スタックトレース、リクエスト内容は送らない。ブラウザのPOSTルートではこのソースを名乗れない。
+- **テスターの音声・画面:** 通常の運用データとは別の[テスター収録](tester-capture.md)。Factoryに音声・動画は送らない。
+
+```toml
+[runtime]
+save = ["save-timeout", "write-rejected"]
+export = ["render-budget"]
+```
+
+サーバー内で `createLocalRuntimeObserver({ binary, database, manifest })` を一度作り、該当の確定した失敗分岐で `recordRuntime({ id, port: "save", code: "save-timeout" })` を呼ぶ。IDは失敗ごとのUUID。再送は同じIDにする。失敗しても補助機能なので製品の結果は変えない。非Node製品では同じJSONを `factory --db <db> observe-runtime --manifest <configured-file>` の標準入力に渡せる。設定外コード・追加フィールドは拒否される。

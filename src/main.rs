@@ -40,6 +40,10 @@ enum Action {
         #[arg(long)]
         manifest: PathBuf,
     },
+    ObserveRuntime {
+        #[arg(long)]
+        manifest: PathBuf,
+    },
     Issues {
         #[arg(long, default_value = "")]
         after: String,
@@ -90,6 +94,9 @@ enum Action {
     FeedbackDemo {
         #[arg(long, default_value_t = 8790)]
         port: u16,
+        /// Try the report form using your product's observation ports.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
     },
     CheckMerge,
     CheckRelease,
@@ -149,8 +156,8 @@ fn run(cli: Cli) -> Result<Option<Value>> {
             http::dashboard(&cli.db, port, lan_ip.zip(lan_cidr.as_deref()))?;
             return Ok(None);
         }
-        Action::FeedbackDemo { port } => {
-            http::product(&cli.db, port)?;
+        Action::FeedbackDemo { port, manifest } => {
+            http::product(&cli.db, port, manifest.as_deref())?;
             return Ok(None);
         }
         Action::Collect => core::collect(&mut open()?, io::stdin().lock())?,
@@ -168,6 +175,11 @@ fn run(cli: Cli) -> Result<Option<Value>> {
             let manifest = feedback::load(&manifest)?;
             let input = core::read_json(io::stdin().lock(), 1024)?;
             feedback::observe(&mut open()?, &manifest, input)?
+        }
+        Action::ObserveRuntime { manifest } => {
+            let manifest = feedback::load(&manifest)?;
+            let input = core::read_json(io::stdin().lock(), 1024)?;
+            feedback::observe_runtime(&mut open()?, &manifest, input)?
         }
         Action::Issues { after, limit } => json!(core::issues(&open()?, &after, limit)?),
         Action::SwarmPlan {

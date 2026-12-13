@@ -1,13 +1,21 @@
+import { mountTesterCapture } from "/tester-capture.mjs";
 import { createObservation } from "/observation.mjs";
 
 const { ports } = await (await fetch("/ports")).json();
 const observer = createObservation({ ports });
 for (const port of Object.keys(ports)) {
-  observer.mountFeedback(document.getElementById(port), port);
+  observer.mountFeedback(document.getElementById("factory-port-" + port), port);
 }
 
+const signalDemo = document.getElementById("signal-demo");
 const consent = document.getElementById("signal-consent");
 consent.checked = false;
-consent.addEventListener("change", () => observer.setInteractionConsent(consent.checked));
-document.getElementById("signal-press").addEventListener("click", () => observer.press("save"));
-document.getElementById("signal-blocked").addEventListener("click", () => observer.blocked("save"));
+if (!Object.hasOwn(ports, "save")) {
+  signalDemo.hidden = true; // the sample carries save-specific button labels
+} else {
+  consent.addEventListener("change", () => observer.setInteractionConsent(consent.checked));
+  document.getElementById("signal-press").addEventListener("click", () => observer.press("save"));
+  document.getElementById("signal-blocked").addEventListener("click", () => observer.blocked("save"));
+}
+
+mountTesterCapture(document.getElementById("tester-capture"));

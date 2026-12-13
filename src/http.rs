@@ -10,17 +10,21 @@ use std::{
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const APP: &str = include_str!("product.mjs");
+const TESTER_CAPTURE: &str = include_str!("../adapters/tester-capture.mjs");
 const OBSERVATION: &str = include_str!("../adapters/observation.mjs");
 const FRICTION: &str = include_str!("../adapters/browser-friction.mjs");
 const ADAPTER: &str = include_str!("../adapters/user-feedback.mjs");
 const CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'";
 
 fn reply(request: Request, status: u16, kind: &str, body: String) {
+    reply_with_policy(request, status, kind, body, CSP);
+}
+fn reply_with_policy(request: Request, status: u16, kind: &str, body: String, policy: &str) {
     let mut response = Response::from_string(body).with_status_code(status);
     for (name, value) in [
         ("Content-Type", format!("{kind}; charset=utf-8")),
         ("Cache-Control", "no-store".into()),
-        ("Content-Security-Policy", CSP.into()),
+        ("Content-Security-Policy", policy.into()),
         ("X-Content-Type-Options", "nosniff".into()),
     ] {
         response.add_header(
@@ -54,15 +58,18 @@ fn page(title: &str, body: &str) -> String {
 <title>{title}</title><style>:root{{color-scheme:dark;background:#111719;color:#e4f5ef;font:16px system-ui}}main{{max-width:64rem;margin:6vh auto;padding:0 5vw}}small{{color:#8edbc6;letter-spacing:.12em}}section{{background:#1b2629;padding:1rem 1.3rem;margin:1rem 0;border-radius:12px;overflow:auto}}td,th{{padding:.65rem;text-align:left;border-bottom:1px solid #3d5456}}button,select{{font:inherit;padding:.4rem}}a{{color:#9ee5d0}}code{{overflow-wrap:anywhere}}</style><main>{body}</main></html>"#
     )
 }
-pub fn product(path: &Path, port: u16) -> Result<()> {
-    let m = feedback::parse(include_str!("../fixtures/feedback.toml"))?;
-    let manifest = serde_json::to_string(&m)?;
+pub fn product(path: &Path, port: u16, manifest_path: Option<&Path>) -> Result<()> {
+    let m = match manifest_path {
+        Some(file) => feedback::load(file)?,
+        None => feedback::parse(include_str!("../fixtures/feedback.toml"))?,
+    };
+    let manifest = json!({"product":m.product,"ports":m.ports}).to_string();
     let sections = m
         .ports
         .iter()
         .map(|(key, p)| {
             format!(
-                "<section><h2>{}</h2><div id=\"{key}\"></div></section>",
+                "<section><h2>{}</h2><div id=\"factory-port-{key}\"></div></section>",
                 escape(&p.label)
             )
         })
@@ -75,21 +82,32 @@ pub fn product(path: &Path, port: u16) -> Result<()> {
         <section id="signal-demo"><h2>任意の操作シグナル</h2>
         <label><input type="checkbox" id="signal-consent"> デモの保存操作で、連打と操作不能の種類だけを送る</label>
         <p><button id="signal-press" type="button">保存ボタン（テスト）</button>
-        <button id="signal-blocked" type="button">保存ができない状態を試す</button></p></section><script type="module" src="/app.mjs"></script>"#
+        <button id="signal-blocked" type="button">保存ができない状態を試す</button></p></section>
+        <section><details><summary>テスター用：画面と音声の短時間収録</summary><div id="tester-capture"></div></details></section>
+        <script type="module" src="/app.mjs"></script>"#
         ),
     );
     let (server, host) = listen(Ipv4Addr::LOCALHOST, port)?;
     let origin = format!("http://{host}");
+    let tester_csp = format!("{CSP}; media-src blob:");
     for mut request in server.incoming_requests() {
         if unique_header(&request, "Host") != Some(host.as_str()) {
             reply(request, 403, "text/plain", "Forbidden".into());
             continue;
         }
+        let policy = if request.method() == &Method::Get && request.url() == "/" {
+            tester_csp.as_str()
+        } else {
+            CSP
+        };
         let (status, kind, body) = match (request.method(), request.url()) {
             (&Method::Get, "/") => (200, "text/html", html.clone()),
             (&Method::Get, "/app.mjs") => (200, "text/javascript", APP.into()),
             (&Method::Get, "/feedback.mjs" | "/user-feedback.mjs") => {
                 (200, "text/javascript", ADAPTER.into())
+            }
+            (&Method::Get, "/tester-capture.mjs") => {
+                (200, "text/javascript", TESTER_CAPTURE.into())
             }
             (&Method::Get, "/observation.mjs") => (200, "text/javascript", OBSERVATION.into()),
             (&Method::Get, "/browser-friction.mjs") => (200, "text/javascript", FRICTION.into()),
@@ -129,7 +147,7 @@ pub fn product(path: &Path, port: u16) -> Result<()> {
             }
             _ => (404, "text/plain", "Not found".into()),
         };
-        reply(request, status, kind, body);
+        reply_with_policy(request, status, kind, body, policy);
     }
     Ok(())
 }

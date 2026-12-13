@@ -146,9 +146,28 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
         "/observation.mjs",
         "/browser-friction.mjs",
         "/user-feedback.mjs",
+        "/tester-capture.mjs",
     ] {
         assert_eq!(request(demo.1, "GET", module, None, "").unwrap().0, 200);
     }
+    assert_eq!(
+        request(dash.1, "GET", "/tester-capture.mjs", None, "")
+            .unwrap()
+            .0,
+        404
+    );
+    let runtime = json!({"kind":"runtime","id":"12345678-1234-1234-1234-123456789abc","port":"save","code":"save-timeout"})
+        .to_string();
+    assert_eq!(
+        request(demo.1, "POST", "/api/observation", Some(&own), &runtime)
+            .unwrap()
+            .0,
+        422
+    );
+    let (_, manifest_json) = request(demo.1, "GET", "/ports", None, "").unwrap();
+    let manifest: Value = serde_json::from_str(&manifest_json).unwrap();
+    assert!(manifest.get("runtime").is_none());
+    assert!(manifest["ports"]["general"]["reasons"]["feature-request"].is_string());
     let signal = json!({"kind":"interaction","id":"12345678-1234-1234-1234-123456789abc","port":"save","code":"blocked-action"})
         .to_string();
     for (server, origin, code) in [
