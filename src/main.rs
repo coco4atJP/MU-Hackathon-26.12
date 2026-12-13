@@ -1,11 +1,11 @@
 use mu_hackathon_26_12::{board, core, feedback, http, runtime};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::{
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -97,7 +97,45 @@ fn demo() -> Result<Value> {
         "after":after,"rollback":rollback,"restored":core::report(&c)?}),
     )
 }
+
+fn show_board(
+    db: &mut rusqlite::Connection,
+    run: Option<&str>,
+    mut after: u64,
+    follow: bool,
+    source_log: Option<&Path>,
+) -> Result<Value> {
+    const PAGE: usize = 200;
+    let run = match (run, source_log) {
+        (None, Some(path)) => Some(board::run_id(path)?),
+        (id, _) => id,
+    };
+    loop {
+        if let Some(path) = source_log
+            && (!follow || path.exists())
+        {
+            board::import(db, path, run)?;
+        }
+        let events = board::read(db, run, after, PAGE, false)?;
+        if !follow {
+            return Ok(json!(events));
+        }
+        for event in &events {
+            let mut out = io::stdout().lock();
+            writeln!(out, "{event}")?;
+            out.flush()?;
+            after = event["seq"].as_u64().context("invalid board sequence")?;
+        }
+        if events.len() < PAGE {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
 fn run(cli: Cli) -> Result<Option<Value>> {
+    // Opening the DB may create it. Pure checks, demo and the read-only
+    // dashboard must never take this path.
+    let open = || core::db(&cli.db);
     let checked = match cli.command {
         Action::Demo => demo()?,
         Action::CheckMerge => {
@@ -114,74 +152,49 @@ fn run(cli: Cli) -> Result<Option<Value>> {
             http::product(&cli.db, port)?;
             return Ok(None);
         }
-        action => {
-            let mut c = core::db(&cli.db)?;
-            match action {
-                Action::Collect => core::collect(&mut c, io::stdin().lock())?,
-                Action::Report => core::report(&c)?,
-                Action::Evaluate => core::evaluate(&c)?,
-                Action::Promote { approve } => core::transition(&mut c, true, approve)?,
-                Action::Rollback => core::transition(&mut c, false, false)?,
-                Action::Dream { limit } => core::dream(&mut c, limit)?,
-                Action::Feedback { manifest } => feedback::accept(
-                    &mut c,
-                    &feedback::load(&manifest)?,
-                    core::read_json(io::stdin().lock(), 1024)?,
-                )?,
-                Action::Issues { after, limit } => json!(core::issues(&c, &after, limit)?),
-                Action::SwarmPlan {
-                    harness,
-                    repo,
-                    task,
-                } => board::plan(&mut c, &harness, &repo, &task)?,
-                Action::SwarmImport { log, run } => board::import(&mut c, &log, run.as_deref())?,
-                Action::Serve {
-                    runs,
-                    poll_seconds,
-                    dream_interval,
-                } => {
-                    runtime::serve(&mut c, &runs, poll_seconds, dream_interval)?;
-                    return Ok(None);
-                }
-                Action::Board {
-                    run,
-                    mut after,
-                    follow,
-                    source_log,
-                } => {
-                    let run = match (run.as_deref(), source_log.as_deref()) {
-                        (None, Some(p)) => Some(board::run_id(p)?),
-                        (x, _) => x,
-                    };
-                    loop {
-                        if let Some(path) = &source_log
-                            && (!follow || path.exists())
-                        {
-                            board::import(&mut c, path, run)?;
-                        }
-                        let events = board::read(&c, run, after, 200, false)?;
-                        if !follow {
-                            break json!(events);
-                        }
-                        for x in &events {
-                            let mut out = io::stdout().lock();
-                            writeln!(out, "{x}")?;
-                            out.flush()?;
-                            after = x["seq"]
-                                .as_u64()
-                                .expect("board sequence is an unsigned integer");
-                        }
-                        if events.len() < 200 {
-                            std::thread::sleep(Duration::from_secs(1));
-                        }
-                    }
-                }
-                _ => unreachable!("command handled at outer level"),
-            }
+        Action::Collect => core::collect(&mut open()?, io::stdin().lock())?,
+        Action::Report => core::report(&open()?)?,
+        Action::Evaluate => core::evaluate(&open()?)?,
+        Action::Promote { approve } => core::transition(&mut open()?, true, approve)?,
+        Action::Rollback => core::transition(&mut open()?, false, false)?,
+        Action::Dream { limit } => core::dream(&mut open()?, limit)?,
+        Action::Feedback { manifest } => feedback::accept(
+            &mut open()?,
+            &feedback::load(&manifest)?,
+            core::read_json(io::stdin().lock(), 1024)?,
+        )?,
+        Action::Issues { after, limit } => json!(core::issues(&open()?, &after, limit)?),
+        Action::SwarmPlan {
+            harness,
+            repo,
+            task,
+        } => board::plan(&mut open()?, &harness, &repo, &task)?,
+        Action::SwarmImport { log, run } => board::import(&mut open()?, &log, run.as_deref())?,
+        Action::Serve {
+            runs,
+            poll_seconds,
+            dream_interval,
+        } => {
+            runtime::serve(&mut open()?, &runs, poll_seconds, dream_interval)?;
+            return Ok(None);
         }
+
+        Action::Board {
+            run,
+            after,
+            follow,
+            source_log,
+        } => show_board(
+            &mut open()?,
+            run.as_deref(),
+            after,
+            follow,
+            source_log.as_deref(),
+        )?,
     };
     Ok(Some(checked))
 }
+
 fn main() -> std::process::ExitCode {
     let result = run(Cli::parse()).and_then(|v| {
         if let Some(value) = v {

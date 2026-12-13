@@ -24,3 +24,14 @@ node --test tests/*.test.mjs
 Rustのテストは一時DBを使います。ブラウザ用アダプタのテストと Swarm Harness のドライラン検証には Node.js 20 以上を使います。本番の資格情報や生ログは必要ありません。
 
 DBが必要な変更は、旧データを残す方針と巻き戻し方法をPRに書きます。ユーザーの報告や作業ログを、そのままテストのデータにしないでください。
+
+## コードの入口
+
+| 変更したいもの | 最初に見る場所 |
+| --- | --- |
+| CLIの引数と実行順 | `src/main.rs` |
+| 受信データの形式・重複排除 | `src/core/events.rs`、報告窓口の許可リストは `src/feedback.rs` |
+| 証拠の集約・分類 | `src/core/triage.rs` と `src/core/decision.rs` |
+| Issue候補の継続管理 | `src/core/inbox.rs` |
+| RSIの評価と承認、Dreaming | `src/core/rsi.rs`、評価入力は `fixtures/eval.json` |
+| ローカル監視・サンプル画面 | `src/runtime.rs`、`src/http.rs`、Swarmログは `src/board.rs` |
