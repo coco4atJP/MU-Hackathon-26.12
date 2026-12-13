@@ -1,0 +1,148 @@
+name: Release Factory binary
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "New release tag (factory-vMAJOR.MINOR.PATCH)"
+        required: true
+        type: string
+      publish:
+        description: "Send the verified bundle to the production approval gate"
+        required: true
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: factory-binary-manual-release
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      binary-digest: ${{ steps.freeze.outputs.digest }}
+    steps:
+      - name: Validate version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^factory-v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$ ]]
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify the selected source and build
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          node --test tests/*.test.mjs
+          cargo build --release --locked
+      - name: Smoke-test and freeze the actual built binary
+        id: freeze
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          mkdir -p bundle package/deploy package/docs package/workers
+          install -m 0755 target/release/factory package/factory
+          install -m 0755 workers/basket_solver.py package/workers/
+          install -m 0644 deploy/factory{,-dashboard,-dashboard-lan,-pilot}.service package/deploy/
+          install -m 0644 docs/vm.md docs/factory-execution.md package/docs/
+          bash tests/pilot-service-smoke.sh "$PWD/package/factory"
+          tar -C package --sort=name --mtime="@$(git show -s --format=%ct)" --owner=0 --group=0 --numeric-owner -cf - . | gzip -n > bundle/factory-linux-x86_64.tar.gz
+          sha256sum bundle/factory-linux-x86_64.tar.gz | awk '{print "digest="$1}' >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$GITHUB_SHA" > bundle/commit.txt
+          printf '%s\n' "$VERSION" > bundle/version.txt
+      - name: Store the immutable candidate
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: factory-linux-x86_64-${{ github.run_attempt }}
+          path: bundle/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Show what production would publish
+        env:
+          DIGEST: ${{ steps.freeze.outputs.digest }}
+          VERSION: ${{ inputs.version }}
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          printf '### Factory release candidate\n- Version: `%s`\n- Commit: `%s`\n- SHA-256: `%s`\n- [Exact tested candidate](%s)\n' "$VERSION" "$GITHUB_SHA" "$DIGEST" "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+
+  production:
+    if: inputs.publish
+    needs: candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: factory-production
+    permissions:
+      contents: write
+    steps:
+      - name: Require an explicitly enabled production environment
+        env:
+          ENABLE: ${{ secrets.FACTORY_PRODUCTION_ENABLE }}
+        run: test "$ENABLE" = enabled
+      - name: Download the approved build, without checking out or executing product code
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.artifact-id }}
+          path: candidate
+          merge-multiple: true
+      - name: Publish the exact verified bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          DIGEST: ${{ needs.candidate.outputs.binary-digest }}
+        run: |
+          set -euo pipefail
+          cd candidate
+          asset=factory-linux-x86_64.tar.gz
+          [[ "$VERSION" =~ ^factory-v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$ ]]
+          [[ "$DIGEST" =~ ^[a-f0-9]{64}$ && "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test ! -L "$asset" && test -f "$asset"
+          test "$(cat commit.txt)" = "$GITHUB_SHA"
+          test "$(cat version.txt)" = "$VERSION"
+          printf '%s  %s\n' "$DIGEST" "$asset" | sha256sum --check --strict
+          # Do not replace tags. A matching lightweight tag can be resumed after
+          # an interrupted release. An annotated or different tag stops the run.
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$VERSION")
+          tag=$(jq -r --arg ref "refs/tags/$VERSION" '.[] | select(.ref == $ref) | [.object.type,.object.sha] | join(":")' <<<"$refs")
+          if [[ -z "$tag" ]]; then
+            tag=$(gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$VERSION" -f sha="$GITHUB_SHA" --jq '.object | [.type,.sha] | join(":")')
+          fi
+          test "$tag" = "commit:$GITHUB_SHA"
+          load_release() {
+            gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" \
+              | jq -ce --arg version "$VERSION" '[.[][] | select(.tag_name == $version)] | if length <= 1 then (.[0] // {}) else error("multiple matching releases") end'
+          }
+          release=$(load_release)
+          if [[ "$release" == '{}' ]]; then
+            gh release create "$VERSION" --draft --verify-tag --title "$VERSION" \
+              --notes "Factory Linux x86_64; commit $GITHUB_SHA; SHA-256 $DIGEST."
+            release=$(load_release)
+          fi
+          rid=$(jq -er '.id' <<<"$release")
+          is_draft=$(jq -r '.draft' <<<"$release")
+          assets=$(gh api "repos/$GH_REPO/releases/$rid/assets")
+          if [[ "$assets" == '[]' && "$is_draft" == true ]]; then
+            gh release upload "$VERSION" "$asset"
+            assets=$(gh api "repos/$GH_REPO/releases/$rid/assets")
+          fi
+          # No overwrite and no publishing unexpected attachments.
+          jq -e --arg name "$asset" --arg digest "sha256:$DIGEST" \
+            'length == 1 and .[0].name == $name and .[0].digest == $digest and .[0].state == "uploaded"' <<<"$assets" >/dev/null
+          if [[ "$is_draft" == true ]]; then
+            gh api --method PATCH "repos/$GH_REPO/releases/$rid" -F draft=false --jq '.html_url'
+          fi
+          gh api "repos/$GH_REPO/releases/$rid" --jq 'if .draft then error("still a draft") else .html_url end'

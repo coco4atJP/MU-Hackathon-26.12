@@ -69,3 +69,35 @@ cargo run --locked -- --db model-pilot.sqlite3 pilot-run --worker workers/basket
 ```
 
 [公式Qwen GGUF](https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF) と [llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) を使い、CPUで提案 → 独立検証の不合格 → 同じ作業票で再提案 → ローカルマージを確認済み。再現担当は算術の確定処理、LLMは候補ルールの提案だけを行います。モデルの出力は自由なコードではなく、サンプルの候補ルール名に限定しています。SQLiteのロックで同じDBの同時処理を止め、中断した試行を「テスト失敗」と混同せずに再開します。
+
+## 自動で拾って、検証環境まで出す
+
+専用DBを使い、まずターミナルを2つ開きます。Linux、Git、Python 3 が必要です。
+ここで出すのはバスケット製品の **ローカル検証用成果物** です。
+
+```sh
+cargo build --locked
+target/debug/factory --db pilot-ops.sqlite3 pilot-serve \
+  --reproducer workers/basket_solver.py --proposer workers/basket_solver.py \
+  --staging-dir pilot-staging --window-seconds 2 --poll-seconds 1
+```
+
+```sh
+target/debug/factory --db pilot-ops.sqlite3 pilot-report
+```
+
+- 常駐側が報告を拾い、再現と提案を別プロセスで行います。提案役だけを既存のループバック用 `workers/basket_model.py` に変更できます。モデルを動かす場合は、上記の手動起動を使います。ネットワークなしの systemd サンプルはソルバーを使います。
+- 書き換え可能なのは固定サンプルのルールだけです。コントローラーが候補を再構成し、独立したテスト結果と同じ差分であることを照合してからマージします。報告されたケースのほか、壊れていない操作も確認します。
+- 最初にマージを確認した後、次に閉じた時間枠で結果ファイルを1件配置し、**配置先から読み戻した内容**で別のスモークテストを行います。本番候補は承認待ちになりますが、このコマンドには本番を承認・配布する経路はありません。
+- ファイル配置だけ完了してコントローラーが落ちても、再起動時に元の配布枠と同じファイルを照合します。食い違いやファイル消失時は止まります。DB、配布先、間隔は同じ組み合わせで使います。既定は6時間です。デモから既定に戻すときは別DBと空の配布先を使います。
+- `pilot-serve --once` は1回だけ進行を試みてその時点の状態を表示します。一般製品のコード修正、GitHub PR更新、外部モデルによる監査ではありません。
+
+## Factory 自体を GitHub Releases に出す
+
+初回だけ、リポジトリ管理者が Settings → Environments に `factory-production` を作り、既定ブランチのみに制限し、[必須レビュアー](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)を設定してください。承認を要件とする場合は、利用中のプランとリポジトリ可視性で必須レビュアーが使えることを確認し、使えない場合は公開経路を有効にしません。承認設定ができてから、その環境 **だけ** に環境シークレット `FACTORY_PRODUCTION_ENABLE` を値 `enabled` で登録します。リポジトリ・組織レベルには設定しません。
+
+1. Actions → **Release Factory binary** → **Run workflow**。既定ブランチと新しい `factory-v0.1.0` 形式の版名を選びます。初回リハーサルは `publish=false`。タグやリリースを作らず、テスト済み配布物だけが run に残ります。
+2. 実際に配布する run は `publish=true` で開始します。その run の Summary にあるコミットと SHA-256 を見て、**同じ run の production ジョブ** を承認します。リハーサルと公開用に別々の run を作った場合、確認対象は後者です。
+3. 承認後、同じ run の固定成果物を再取得・再検査し、GitHub Releases に Linux x86_64 向けの Factory と unit・運用手順を入れたアーカイブを出します。途中で失敗したら同じ run の失敗ジョブだけを再実行します。タグの指すコミットや配布ファイルのハッシュが違えば上書きせずに停止します。
+
+これは **Factory 本体の配布** です。既存製品への自動デプロイやVMへの自動更新は行いません。VM更新時は、セットアップ手順とバックアップを確認し、直前の配布物を残します。DB互換性がある場合は前のバイナリに戻せます。DB形式が変わった場合は停止して、旧バイナリとその版のDBバックアップをセットで復元します。

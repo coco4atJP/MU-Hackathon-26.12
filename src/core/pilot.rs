@@ -13,13 +13,13 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{Value, json};
 use std::path::Path;
 
-const FILE: &str = "basket.rule";
-const REPORT: Witness = Witness {
+pub(super) const FILE: &str = "basket.rule";
+pub(super) const REPORT: Witness = Witness {
     total: 3,
     removed: 2,
     expected: 1,
 };
-const CONTROLS: [Witness; 4] = [
+pub(super) const CONTROLS: [Witness; 4] = [
     Witness {
         total: 2,
         removed: 0,
@@ -58,6 +58,24 @@ pub fn report(path: &Path) -> Result<Value> {
 }
 
 pub fn run(path: &Path, program: &Path) -> Result<Value> {
+    run_with_workers(path, program, program)
+}
+
+pub(super) fn queued(path: &Path) -> Result<bool> {
+    let c = db(path)?;
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE event_id='pilot-basket-01'
+            AND source='human' AND area='pilot-basket' AND code='stale-count')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn run_with_workers(
+    path: &Path,
+    reproduction_program: &Path,
+    proposal_program: &Path,
+) -> Result<Value> {
     let mut lock_path = path.as_os_str().to_os_string();
     lock_path.push(".pilot-lock");
     let mut guard = Connection::open(lock_path)?;
@@ -173,14 +191,16 @@ pub fn run(path: &Path, program: &Path) -> Result<Value> {
         .filter_map(first_failure)
         .collect();
     let mut results = Vec::new();
-    let worker = Worker::new(program)?;
+    let reproducer = Worker::new(reproduction_program)?;
+    let proposer = Worker::new(proposal_program)?;
     loop {
         let n = wo::start(&mut c, &id)?;
         let result = (|| -> Result<(String, String, Rule, Option<Witness>)> {
             wo::claim(&mut c, &id, n, "reproducer", "reproduce")?;
             wo::claim(&mut c, &id, n, "backend", "patch")?;
             wo::claim(&mut c, &id, n, "tester", "verify")?;
-            let evidence: Reproduction = worker.call(&Request::Reproducer { report: REPORT })?;
+            let evidence: Reproduction =
+                reproducer.call(&Request::Reproducer { report: REPORT })?;
             ensure!(evidence.confirmed, "worker did not reproduce report");
             wo::handoff(
                 &mut c,
@@ -190,7 +210,7 @@ pub fn run(path: &Path, program: &Path) -> Result<Value> {
                 "backend",
                 "confirmed sample mismatch",
             )?;
-            let candidate: Candidate = worker.call(&Request::Proposer {
+            let candidate: Candidate = proposer.call(&Request::Proposer {
                 reproduction: REPORT,
                 failed: &failed,
                 attempted: &attempted,
@@ -274,6 +294,22 @@ fn finish(
     patch: &str,
     results: Vec<Value>,
 ) -> Result<Value> {
+    let order = wo::status(c, id)?;
+    let suite = sha(&serde_json::to_vec(&(REPORT, CONTROLS))?);
+    let digest = sha(patch.as_bytes());
+    let tested = &order["log"]
+        .as_array()
+        .context("missing pilot log")?
+        .last()
+        .context("missing verification receipt")?["entry"];
+    ensure!(
+        order["state"] == "verified"
+            && tested["event"] == "tested"
+            && tested["artifact"] == digest
+            && tested["suite"] == suite
+            && tested["outcome"] == "passed",
+        "merge requires a passing receipt for this exact patch and suite"
+    );
     let paths = g.git(&["diff", "--name-only", base, head, "--"])?;
     let scope = paths.trim() == FILE;
     let gate = Policy::default().merge_gate(
@@ -303,12 +339,54 @@ fn finish(
     let merged = g.git(&["rev-parse", "HEAD"])?;
     ensure!(merged.trim() == head, "pilot head changed");
     let result = json!({"mode":"pilot","attempts":results,"patch":patch,"order":wo::status(c,id)?,
-            "local_merge":head,"production":"disabled","external_writes":0});
+            "local_merge":head,"base":base,"verified_patch_sha256":digest,"production":"disabled","external_writes":0});
     c.execute(
         "INSERT INTO pilot_outcomes VALUES (?,?)",
         rusqlite::params![id, result.to_string()],
     )?;
     Ok(result)
+}
+
+/// Re-materialize only a prior independently verified sample merge, never a
+/// path, command, test output, or artifact supplied by a worker.
+pub(super) fn verified_artifact(
+    c: &Connection,
+    order_id: &str,
+) -> Result<(String, String, String)> {
+    let raw: String = c.query_row(
+        "SELECT result FROM pilot_outcomes WHERE id=?",
+        [order_id],
+        |r| r.get(0),
+    )?;
+    let result: Value = serde_json::from_str(&raw)?;
+    let git = SampleGit::new()?;
+    let base = git.write_and_commit(FILE, Rule::ShowOriginal.source(), "Sample baseline")?;
+    let rule = Rule::SubtractRemoved;
+    ensure!(first_failure(rule).is_none() && !REPORT.passes(Rule::ShowOriginal));
+    let (head, patch) = candidate_commit(&git, &base, rule)?;
+    let order = wo::status(c, order_id)?;
+    let suite = sha(&serde_json::to_vec(&(REPORT, CONTROLS))?);
+    let receipt = &order["log"]
+        .as_array()
+        .context("missing pilot log")?
+        .last()
+        .context("missing verification receipt")?["entry"];
+    ensure!(
+        result["local_merge"] == head
+            && result["patch"] == patch
+            && order["state"] == "verified"
+            && receipt["event"] == "tested"
+            && receipt["outcome"] == "passed"
+            && receipt["suite"] == suite
+            && receipt["artifact"] == sha(patch.as_bytes()),
+        "stored pilot merge does not match independent evidence"
+    );
+    let bytes = git.git(&["show", "HEAD:basket.rule"])?;
+    ensure!(
+        bytes == rule.source(),
+        "artifact is not the verified Git blob"
+    );
+    Ok((base, head, bytes))
 }
 
 #[cfg(all(test, unix))]

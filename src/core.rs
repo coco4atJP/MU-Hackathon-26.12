@@ -5,6 +5,7 @@ pub mod governance;
 mod inbox;
 pub mod personas;
 pub mod pilot;
+pub mod pilot_ops;
 mod pilot_worker;
 pub mod release_ledger;
 mod rsi;

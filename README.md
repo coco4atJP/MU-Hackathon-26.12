@@ -75,3 +75,5 @@ node --test tests/*.test.mjs  # ブラウザ用JSアダプタのみ
 ## 報告から修正・検証・マージまで
 
 `cargo run --locked -- swarm-demo` で、報告を起点に差し戻しと修正を経て一時Gitリポジトリへマージする縦切りを確認できます。[実行・監査・リリース](docs/factory-execution.md)
+
+`pilot-serve` は固定サンプルを自動で拾い、検証・ローカルマージ・時間枠ごとのステージングまで実行します。GitHub Actions の **Release Factory binary** は、承認を経て Factory 自体の検証済みバイナリを GitHub Releases に配布する別経路です。[ローカル実行と公開の手順](docs/factory-execution.md)

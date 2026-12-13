@@ -38,6 +38,21 @@ enum Action {
         #[arg(long)]
         worker: PathBuf,
     },
+    /// Pick up a sample report unattended, verify, and publish to local staging only.
+    PilotServe {
+        #[arg(long)]
+        reproducer: PathBuf,
+        #[arg(long)]
+        proposer: PathBuf,
+        #[arg(long)]
+        staging_dir: PathBuf,
+        #[arg(long, default_value_t = 21600)]
+        window_seconds: u64,
+        #[arg(long, default_value_t = 2)]
+        poll_seconds: u64,
+        #[arg(long)]
+        once: bool,
+    },
     /// Freeze a report into a durable and inspectable work order.
     Enqueue {
         issue: String,
@@ -184,6 +199,24 @@ fn run(cli: Cli) -> Result<Option<Value>> {
         Action::Personas => json!(core::personas::ROSTER),
         Action::PilotReport => core::pilot::report(&cli.db)?,
         Action::PilotRun { worker } => core::pilot::run(&cli.db, &worker)?,
+        Action::PilotServe {
+            reproducer,
+            proposer,
+            staging_dir,
+            window_seconds,
+            poll_seconds,
+            once,
+        } => {
+            return core::pilot_ops::serve(
+                &cli.db,
+                &staging_dir,
+                &reproducer,
+                &proposer,
+                window_seconds,
+                poll_seconds,
+                once,
+            );
+        }
         Action::Enqueue {
             issue,
             base,

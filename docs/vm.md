@@ -77,3 +77,19 @@ printf '%s\n' \
 - `systemctl is-enabled factory.service factory-dashboard.service` がどちらも `enabled`、`systemctl is-active factory.service factory-dashboard.service` が `active`。
 - 30秒以内の稼働時刻が出る。許可した別端末からLAN版を開ける場合は、個別報告や証拠IDが表示されないことを確認する。
 - Factoryを再起動しても件数と分類ルールが残ることを確認する。GitHubのマージだけではVMへの更新は走らない。更新時は新バイナリをビルドしてサービスを止め、バイナリを置換し、使っているサービスを再起動する。
+
+## サンプル製品の実行・配布を常駐させる（任意）
+
+通常の観測サービスとは別の unit / DB で実行します。上にある初回ユーザー作成と Factory バイナリ配置の後、信頼できる同じ版の同梱ファイルを置きます。Python 3 と Git が必要です。
+
+```sh
+sudo install -D -m 0755 workers/basket_solver.py /opt/software-rsi-factory/workers/basket_solver.py
+sudo install -m 0644 deploy/factory-pilot.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now factory-pilot.service
+sudo -u software-factory /opt/software-rsi-factory/factory \
+  --db /var/lib/software-rsi-factory-pilot/pilot.sqlite3 pilot-report
+sudo journalctl -u factory-pilot.service -n 30
+```
+
+通常は次の6時間枠の終了後に、専用 state ディレクトリ内の `staging/` に検証用ファイルが1件出ます。状態は journal で見えます。通常の観測ダッシュボードには混ぜません。unit はループバックを含むホストのネットワーク/モデルサーバーに接続せず、ソルバーで確認します。停止は `sudo systemctl disable --now factory-pilot.service`。実行コマンドと Factory 自体の配布は [実行・監査・リリース](factory-execution.md) を参照してください。
