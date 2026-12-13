@@ -52,6 +52,22 @@ pub fn enqueue(
     paths: &[&str],
     max_attempts: u8,
 ) -> Result<String> {
+    enqueue_with_binding(c, issue_id, base, expected, paths, max_attempts, |_, _| {
+        Ok(())
+    })
+}
+
+/// Persist the controller's trusted routing record in the same transaction as
+/// the work order. No worker starts until both writes are durable.
+pub(super) fn enqueue_with_binding(
+    c: &mut Connection,
+    issue_id: &str,
+    base: &str,
+    expected: &str,
+    paths: &[&str],
+    max_attempts: u8,
+    bind: impl FnOnce(&Connection, &str) -> Result<()>,
+) -> Result<String> {
     ensure!(hex(base, 40) || hex(base, 64), "invalid base revision");
     ensure!(
         bounded(expected) && (1..=8).contains(&max_attempts),
@@ -94,6 +110,7 @@ pub fn enqueue(
         "INSERT INTO work_orders(id,snapshot,created_at) VALUES (?,?,?) ON CONFLICT(id) DO NOTHING",
         params![id, snapshot, clock()],
     )?;
+    bind(&t, &id)?;
     t.commit()?;
     Ok(id)
 }
