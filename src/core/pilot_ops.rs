@@ -367,7 +367,10 @@ mod tests {
         let db_path = root.path().join("pilot.db");
         let staging = root.path().join("staging");
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("workers/basket_solver.py");
-        let failed = Path::new("/bin/false");
+        let failed = [Path::new("/usr/bin/false"), Path::new("/bin/false")]
+            .into_iter()
+            .find(|path| path.is_file())
+            .expect("the test requires an executable false command");
         let s = Service::new(&db_path, &staging, 10)?;
         pilot::report(&db_path)?;
         assert!(s.tick(&script, failed).is_err());

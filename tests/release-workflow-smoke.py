@@ -27,7 +27,7 @@ def workflow_script(name):
     return "\n".join(line[10:] for line in script.splitlines()) + "\n"
 
 
-FAKE = """#!/usr/bin/python3
+FAKE = """#!/usr/bin/env python3
 import json, os, pathlib, sys
 p = pathlib.Path(os.environ["MOCK_GH_STATE"])
 s = json.loads(p.read_text())

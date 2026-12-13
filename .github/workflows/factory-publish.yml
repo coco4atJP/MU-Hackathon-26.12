@@ -105,11 +105,15 @@ jobs:
           [[ "$VERSION" =~ ^factory-v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$ ]]
           [[ "$DIGEST" =~ ^[a-f0-9]{64}$ && "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
           for file in "$asset" commit.txt version.txt; do
-            [[ -f "$file" && ! -L "$file" ]]
+            if [ -L "$file" ] || [ ! -f "$file" ]; then
+              printf 'Expected a regular candidate file: %s\n' "$file" >&2
+              exit 1
+            fi
           done
           test "$(cat commit.txt)" = "$SOURCE_SHA"
           test "$(cat version.txt)" = "$VERSION"
-          printf '%s  %s\n' "$DIGEST" "$asset" | sha256sum --check --strict
+          checksum=$(shasum -a 256 "$asset")
+          test "${checksum%% *}" = "$DIGEST"
           [[ "$CANDIDATE_RUN" =~ ^[0-9]+$ ]]
           notes="Factory candidate run $GH_REPO/$CANDIDATE_RUN; tag $VERSION; commit $SOURCE_SHA; SHA-256 $DIGEST."
           load_release() {
