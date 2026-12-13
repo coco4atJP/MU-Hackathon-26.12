@@ -10,6 +10,8 @@ use std::{collections::BTreeMap, io::Read, path::Path};
 pub struct Manifest {
     pub product: String,
     pub ports: BTreeMap<String, Port>,
+    #[serde(default)]
+    pub runtime: BTreeMap<String, Vec<String>>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +48,19 @@ pub fn parse(raw: &str) -> Result<Manifest> {
             "invalid feedback port"
         );
     }
+    for (port, codes) in &m.runtime {
+        ensure!(
+            m.ports.contains_key(port)
+                && (1..=16).contains(&codes.len())
+                && codes.iter().all(|code| token(code))
+                && codes
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == codes.len(),
+            "invalid runtime observation allowlist"
+        );
+    }
     Ok(m)
 }
 pub fn load(path: &Path) -> Result<Manifest> {
@@ -57,10 +72,7 @@ pub fn load(path: &Path) -> Result<Manifest> {
     parse(&raw)
 }
 pub fn accept(c: &mut Connection, m: &Manifest, f: Feedback) -> Result<Value> {
-    ensure!(
-        uuid::Uuid::parse_str(&f.id).is_ok_and(|u| u.hyphenated().to_string() == f.id),
-        "invalid feedback id"
-    );
+    validate_id(&f.id)?;
     let p = m
         .ports
         .get(&f.port)
@@ -68,14 +80,7 @@ pub fn accept(c: &mut Connection, m: &Manifest, f: Feedback) -> Result<Value> {
         .context("feedback port or reason is not allowed")?;
     let id = format!("feedback-{}", f.id);
     let t = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    t.execute(
-        "INSERT OR IGNORE INTO feedback_product VALUES(1,?)",
-        [&m.product],
-    )?;
-    let product: String = t.query_row("SELECT name FROM feedback_product WHERE id=1", [], |r| {
-        r.get(0)
-    })?;
-    ensure!(product == m.product, "database belongs to another product");
+    bind_product(&t, &m.product)?;
     let added = put(
         &t,
         &Event {
@@ -105,4 +110,126 @@ pub fn accept(c: &mut Connection, m: &Manifest, f: Feedback) -> Result<Value> {
     }
     t.commit()?;
     Ok(json!({"accepted":true,"duplicate":!added}))
+}
+
+fn validate_id(id: &str) -> Result<()> {
+    ensure!(
+        uuid::Uuid::parse_str(id).is_ok_and(|u| u.hyphenated().to_string() == id),
+        "invalid observation id"
+    );
+    Ok(())
+}
+
+fn bind_product(t: &Connection, name: &str) -> Result<()> {
+    t.execute("INSERT OR IGNORE INTO feedback_product VALUES(1,?)", [name])?;
+    let product: String = t.query_row("SELECT name FROM feedback_product WHERE id=1", [], |r| {
+        r.get(0)
+    })?;
+    ensure!(product == name, "database belongs to another product");
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Observation {
+    Feedback {
+        id: String,
+        port: String,
+        reason: String,
+    },
+    Interaction {
+        id: String,
+        port: String,
+        code: String,
+    },
+}
+
+pub fn observe(c: &mut Connection, m: &Manifest, input: Observation) -> Result<Value> {
+    match input {
+        Observation::Feedback { id, port, reason } => accept(c, m, Feedback { id, port, reason }),
+        Observation::Interaction { id, port, code } => {
+            validate_id(&id)?;
+            ensure!(
+                matches!(code.as_str(), "repeated-press" | "blocked-action"),
+                "unknown interaction code"
+            );
+            let p = m.ports.get(&port).context("unknown interaction port")?;
+            let event = Event {
+                event_id: format!("interaction-{id}"),
+                source: "interaction".into(),
+                area: p.area.clone(),
+                code,
+            };
+            let t = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            bind_product(&t, &m.product)?;
+            let added = put(&t, &event)?;
+            t.commit()?;
+            Ok(json!({"accepted":true,"duplicate":!added}))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeObservation {
+    pub id: String,
+    pub port: String,
+    pub code: String,
+}
+
+/// For trusted product-server instrumentation only; the browser route cannot assign this source.
+pub fn observe_runtime(
+    c: &mut Connection,
+    m: &Manifest,
+    input: RuntimeObservation,
+) -> Result<Value> {
+    validate_id(&input.id)?;
+    let port = m.ports.get(&input.port).context("unknown runtime port")?;
+    ensure!(
+        m.runtime
+            .get(&input.port)
+            .is_some_and(|codes| codes.contains(&input.code)),
+        "runtime code not allowed for port"
+    );
+    let event = Event {
+        event_id: format!("runtime-{}", input.id),
+        source: "runtime".into(),
+        area: port.area.clone(),
+        code: input.code,
+    };
+    let t = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    bind_product(&t, &m.product)?;
+    let added = put(&t, &event)?;
+    t.commit()?;
+    Ok(json!({"accepted":true,"duplicate":!added}))
+}
+
+/// Receives the structured result of server-side review, never the recording.
+pub fn observe_tester(c: &mut Connection, m: &Manifest, f: Feedback) -> Result<Value> {
+    validate_id(&f.id)?;
+    let p = m
+        .ports
+        .get(&f.port)
+        .filter(|p| p.reasons.contains_key(&f.reason))
+        .context("tester finding not allowed")?;
+    let id = format!("tester-{}", f.id);
+    let t = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    bind_product(&t, &m.product)?;
+    let added = put(
+        &t,
+        &Event {
+            event_id: id.clone(),
+            source: "tester".into(),
+            area: p.area.clone(),
+            code: f.reason,
+        },
+    )?;
+    t.commit()?;
+    // A crash before projection does not yield a receipt; resubmitting the same ID is safe.
+    crate::core::sync(c)?;
+    let issue_id: String = c.query_row(
+        "SELECT f.id FROM factory_issues f, json_each(f.evidence_ids) e WHERE e.value=? AND f.state!='inactive'",
+        [&id], |row| row.get(0),
+    )?;
+    Ok(json!({"accepted": true, "duplicate": !added, "issue_id": issue_id}))
 }

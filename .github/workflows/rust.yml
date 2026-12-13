@@ -38,6 +38,8 @@ jobs:
         run: bash tests/pilot-service-smoke.sh "$PWD/target/debug/factory"
       - name: Verify production release command against offline fixtures
         run: python3 tests/release-workflow-smoke.py
+      - name: Verify existing product integration
+        run: node tests/observation-smoke.mjs
       - name: Verify LAN dashboard boundaries
         run: |
           sudo ip address add 192.168.42.20/32 dev lo
