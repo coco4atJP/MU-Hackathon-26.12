@@ -4,6 +4,8 @@ mod events;
 pub mod governance;
 mod inbox;
 pub mod personas;
+pub mod pilot;
+mod pilot_worker;
 pub mod release_ledger;
 mod rsi;
 mod sample_git;

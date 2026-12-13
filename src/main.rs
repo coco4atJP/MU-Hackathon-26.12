@@ -31,6 +31,13 @@ enum Action {
     },
     /// List roles that can collaborate on factory work.
     Personas,
+    /// Queue the fixed basket-product report in the local pilot database.
+    PilotReport,
+    /// Process the known basket report with an operator-supplied tool-free worker.
+    PilotRun {
+        #[arg(long)]
+        worker: PathBuf,
+    },
     /// Freeze a report into a durable and inspectable work order.
     Enqueue {
         issue: String,
@@ -175,6 +182,8 @@ fn run(cli: Cli) -> Result<Option<Value>> {
             core::swarm_demo::run(config)?
         }
         Action::Personas => json!(core::personas::ROSTER),
+        Action::PilotReport => core::pilot::report(&cli.db)?,
+        Action::PilotRun { worker } => core::pilot::run(&cli.db, &worker)?,
         Action::Enqueue {
             issue,
             base,

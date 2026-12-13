@@ -48,3 +48,24 @@ CLIの起票はローカル運用者向けです。ブラウザからの報告�
 ## 接続前に確認すること
 
 このPRに含むのはローカル実行の縦切りと型付きの判定ロジックです。製品VM、モデルを使った実Swarm、外部の独立監査サービス、GitHub Appによる書き込み・本番デプロイは接続・稼働していません。ワークツリーはセキュリティ境界の代わりになりません。実運用を接続する際は、隔離されたWorker、監査主体と承認主体の識別、実行時権限とスコープの強制、競合時の再検証を別に確認します。
+
+## 実プロセスで回すパイロット
+
+```sh
+cargo run --locked -- --db pilot.sqlite3 pilot-report
+cargo run --locked -- --db pilot.sqlite3 pilot-run --worker workers/basket_solver.py
+```
+
+この入口では、本体がSQLiteの報告を読み、再現担当と修正担当を別々のプロセス呼び出しで起動します。標準の探索Workerは報告から候補ルールを選びます。独立検証のケースはWorkerに先渡ししません。たとえば「常に2引く」は元の報告を直しますが、何も取り除かなかった正常ケースを壊すため差し戻します。再実行時は、完了した作業票・マージ結果を再利用します。デモ製品だけが対象で、マージ先は一時Git、本番配布は無効です。
+
+LLMを使う場合はオペレーターが別プロセスで llama-server を `127.0.0.1:18091` に立て、`--worker workers/basket_model.py` を指定します。Workerには固定されたサンプルの数値と検証失敗だけが渡り、入力からファイル、コマンド、ネットワーク宛先、マージ権限を指定できません。Worker実行ファイルとサーバーはオペレーターが管理してください。空の作業ディレクトリや狭いプロトコルは任意実行ファイルのOS隔離ではありません。実製品の自律運用・本番公開・ホスト停止後の任意ジョブ自動復旧はこのパイロットの対象外です。
+
+```sh
+llama-server -m /path/to/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf \
+  --host 127.0.0.1 --port 18091 -c 1024 -t 4 -ngl 0
+# 別ターミナルで。solver版とは新しいDBを使う。
+cargo run --locked -- --db model-pilot.sqlite3 pilot-report
+cargo run --locked -- --db model-pilot.sqlite3 pilot-run --worker workers/basket_model.py
+```
+
+[公式Qwen GGUF](https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF) と [llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) を使い、CPUで提案 → 独立検証の不合格 → 同じ作業票で再提案 → ローカルマージを確認済み。再現担当は算術の確定処理、LLMは候補ルールの提案だけを行います。モデルの出力は自由なコードではなく、サンプルの候補ルール名に限定しています。SQLiteのロックで同じDBの同時処理を止め、中断した試行を「テスト失敗」と混同せずに再開します。
