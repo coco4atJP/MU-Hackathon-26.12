@@ -1,0 +1,25 @@
+[Unit]
+Description=Software RSI Factory LAN observatory (aggregate-only)
+Wants=network-online.target
+After=network-online.target factory.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=software-factory-view
+Group=software-factory
+EnvironmentFile=/etc/software-rsi-factory/lan.env
+WorkingDirectory=/opt/software-rsi-factory
+ExecStart=/opt/software-rsi-factory/factory --db /var/lib/software-rsi-factory/factory-rust.sqlite3 dashboard --port 8787 --lan-ip ${FACTORY_LAN_IP} --lan-cidr ${FACTORY_LAN_CIDR}
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+InaccessiblePaths=-/var/lib/software-rsi-factory/runs
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,194 @@
+use serde_json::{Value, json};
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Service(Child, u16);
+impl Service {
+    fn start(db: &Path, args: &[&str], on_http: bool) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_factory"));
+        cmd.arg("--db")
+            .arg(db)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let port = if on_http {
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = socket.local_addr().unwrap().port();
+            drop(socket);
+            cmd.arg("--port").arg(port.to_string());
+            port
+        } else {
+            0
+        };
+        Self(cmd.spawn().unwrap(), port)
+    }
+}
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn eventually<T>(mut f: impl FnMut() -> Option<T>) -> T {
+    let stop = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(value) = f() {
+            return value;
+        }
+        assert!(
+            Instant::now() < stop,
+            "service did not reach the expected state"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    origin: Option<&str>,
+    body: &str,
+) -> Option<(u16, String)> {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    if let Some(origin) = origin {
+        req += &format!("Origin: {origin}\r\n");
+    }
+    if method == "POST" {
+        req += &format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+    }
+    req += "\r\n";
+    req += body;
+    s.write_all(req.as_bytes()).ok()?;
+    let mut response = String::new();
+    s.read_to_string(&mut response).ok()?;
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    let status = head.split_ascii_whitespace().nth(1)?.parse().ok()?;
+    Some((status, body.into()))
+}
+#[test]
+fn browser_contract_through_daemon_and_read_only_dashboard() {
+    let base = tempfile::tempdir().unwrap();
+    let db = base.path().join("factory.sqlite3");
+    let runs = base.path().join("runs");
+    let run = runs.join("run-demo");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(
+        run.join("board.jsonl"),
+        "{\"ts\":\"2026-12-12T09:00:00Z\",\"event\":\"run_start\"}\n",
+    )
+    .unwrap();
+    let daemon = Service::start(
+        &db,
+        &[
+            "serve",
+            "--poll-seconds",
+            "1",
+            "--dream-interval",
+            "60",
+            "--runs",
+            runs.to_str().unwrap(),
+        ],
+        false,
+    );
+    let demo = Service::start(&db, &["feedback-demo"], true);
+    let dash = Service::start(&db, &["dashboard"], true);
+    assert_eq!(
+        eventually(|| request(demo.1, "GET", "/ports", None, "")).0,
+        200
+    );
+    assert!(
+        request(demo.1, "GET", "/", None, "")
+            .unwrap()
+            .1
+            .contains("報告窓口のデモ")
+    );
+    let input =
+        json!({"id":"12345678-1234-1234-1234-123456789abc","port":"save","reason":"save-failed"})
+            .to_string();
+    assert_eq!(
+        request(
+            demo.1,
+            "POST",
+            "/api/feedback",
+            Some("https://other.invalid"),
+            &input
+        )
+        .unwrap()
+        .0,
+        403
+    );
+    let own = format!("http://127.0.0.1:{}", demo.1);
+    let accepted = request(demo.1, "POST", "/api/feedback", Some(&own), &input).unwrap();
+    assert_eq!(accepted.0, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&accepted.1).unwrap()["duplicate"],
+        false
+    );
+    let replay = request(demo.1, "POST", "/api/feedback", Some(&own), &input).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&replay.1).unwrap()["duplicate"],
+        true
+    );
+    let status = |port| {
+        let (code, data) = request(port, "GET", "/api/status", None, "")?;
+        if code == 200 {
+            serde_json::from_str::<Value>(&data).ok()
+        } else {
+            None
+        }
+    };
+    let visible = eventually(|| {
+        status(dash.1).filter(|s| {
+            s["issues"]["needs-triage"] == 1 && s["events"].as_array().is_some_and(|x| x.len() == 1)
+        })
+    });
+    assert_eq!(visible["feedback_ports"]["save"], 1);
+    assert_eq!(visible["issue_items"][0]["code"], "save-failed");
+    assert!(visible["last_dream"].is_number());
+    assert!(
+        request(dash.1, "GET", "/", None, "")
+            .unwrap()
+            .1
+            .contains("save-failed")
+    );
+    let html = request(dash.1, "GET", "/", None, "").unwrap().1;
+    assert!(html.contains("常駐中"));
+    assert!(html.contains("固定の合成ケース"));
+    assert!(html.contains("2 件改善"));
+    assert_eq!(visible["policy"], "exact-v1");
+    assert_eq!(visible["feedback_total"], 1);
+    assert_eq!(
+        request(dash.1, "POST", "/api/status", None, "").unwrap().0,
+        404
+    );
+    drop(daemon);
+    let _restart = Service::start(
+        &db,
+        &[
+            "serve",
+            "--poll-seconds",
+            "1",
+            "--runs",
+            runs.to_str().unwrap(),
+        ],
+        false,
+    );
+    let newer = eventually(|| {
+        status(dash.1).filter(|s| s["heartbeat"].as_f64() > visible["heartbeat"].as_f64())
+    });
+    assert_eq!(newer["events"].as_array().unwrap().len(), 1);
+    assert_eq!(newer["feedback_ports"]["save"], 1);
+}
