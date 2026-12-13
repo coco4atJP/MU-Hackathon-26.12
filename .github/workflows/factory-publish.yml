@@ -69,6 +69,13 @@ jobs:
 
   production:
     needs: authorize
+    # Failed-job reruns may reuse the successful authorization job.
+    if: >-
+      github.ref_type == 'branch' &&
+      github.ref_name == github.event.repository.default_branch &&
+      github.actor_id == github.repository_owner_id &&
+      github.event.sender.id == github.event.repository.owner.id &&
+      github.triggering_actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -97,7 +104,9 @@ jobs:
           asset=factory-linux-x86_64.tar.gz
           [[ "$VERSION" =~ ^factory-v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$ ]]
           [[ "$DIGEST" =~ ^[a-f0-9]{64}$ && "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
-          test ! -L "$asset" && test -f "$asset"
+          for file in "$asset" commit.txt version.txt; do
+            [[ -f "$file" && ! -L "$file" ]]
+          done
           test "$(cat commit.txt)" = "$SOURCE_SHA"
           test "$(cat version.txt)" = "$VERSION"
           printf '%s  %s\n' "$DIGEST" "$asset" | sha256sum --check --strict
@@ -133,7 +142,7 @@ jobs:
           rid=$(jq -er '.id' <<<"$release")
           is_draft=$(jq -r '.draft' <<<"$release")
           assets=$(gh api "repos/$GH_REPO/releases/$rid/assets")
-          if [[ "$assets" == '[]' && "$is_draft" == true ]]; then
+          if [[ "$is_draft" == true ]] && jq -e 'type == "array" and length == 0' <<<"$assets" >/dev/null; then
             gh release upload "$VERSION" "$asset"
             assets=$(gh api "repos/$GH_REPO/releases/$rid/assets")
           fi

@@ -137,6 +137,12 @@ def trial():
 
         # Validation failures cause no tag, draft or asset writes.
         assert run(False, VERSION="not-a-version")["writes"] == []
+        asset.unlink()
+        mirror = candidate / "mirror"
+        mirror.write_bytes(PAYLOAD)
+        asset.symlink_to(mirror)
+        assert run(False)["writes"] == []
+        asset.unlink()
         asset.write_bytes(b"wrong bytes")
         assert run(False)["writes"] == []
         asset.write_bytes(PAYLOAD)
