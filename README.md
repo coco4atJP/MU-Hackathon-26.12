@@ -1,28 +1,71 @@
-# MU Hackathon 26.12
+# Software RSI Factory · MU Hackathon 26.12
 
-2026年12月のハッカソン用リポジトリです。使用言語は Rust。制作テーマとアプリの構成は未定です。
+動いている製品へのフィードバックで製品を改善し、開発工程の失敗からは **工場の改善方法そのもの** を改善する。ハッカソン版は [Software RSI Factory の既存実装](https://github.com/coco4atJP/software-rsi-factory/commit/50239e49faa142b0e37c2829e7aecf20437dc8d3) を Rust 2024 に移植したものです。
 
-## 開発
+## ローカルで試す
 
-[Rust stable](https://www.rust-lang.org/tools/install) をインストールしてから、リポジトリのルートで実行します。
+Rust stable と C コンパイラ（同梱 SQLite のビルド用）が必要です。実行時に Python やモデルの API キーは要りません。
 
 ```sh
-cargo build --locked
-cargo test --locked
+cargo run --locked -- demo
 ```
 
-PRの前に次を実行します。共通のチェックとして GitHub Actions でも実行します。
+一時DBだけを使い、既存の症状分類では束ねられない二つのタイムアウトを見つけます。独立した固定の評価ケースで候補を比較し、承認を模擬して切り替え、最後に戻します。実データや既存のDBは変更しません。
+
+## 報告窓口から Issue まで
+
+別々のターミナルで、同じ作業ディレクトリから起動します。
+
+```sh
+mkdir -p local-runs
+cargo run --locked -- serve --runs local-runs
+cargo run --locked -- feedback-demo
+cargo run --locked -- dashboard
+```
+
+- [製品デモ](http://127.0.0.1:8790/)で保存・書き出しの困りごとを選んで送ります。
+- [ダッシュボード](http://127.0.0.1:8787/)を更新すると、数秒以内に分類待ち候補が出ます。根拠のイベントIDを表示し、50件ずつページを送れます。
+- 製品への後付けは [報告窓口の契約](docs/integration.md)、専用VMでの常駐は [運用ガイド](docs/vm.md) を参照。デモはループバック限定です（認証や公開運用は別）。
+
+## 製品ループと工場ループ
+
+| 工程 | この版で動くこと |
+| --- | --- |
+| 収集・Issue | JSONLまたは報告窓口。イベントの重複を排除し、根拠付きのローカル候補を作成。操作シグナルは製品の不具合と区別 |
+| 分類 | 難易度・脅威度・重要度を別々に扱うRustの `DecisionModel`。根拠不足は未判定 |
+| Swarm・マージ | 信頼済みのローカル Swarm Harness で読み取り専用ドライラン、外部で作られたログを共有ボードに取り込み。マージ可否は判定のみ |
+| リリース | マージとは別に、同一リビジョン・スモークテスト・戻し先・承認を確認する判定のみ |
+| 監査・RSI | 分類漏れの候補を別の固定評価セットにかけ、承認後に切り替え・ロールバック。Dreaming の合成実験は製品報告と分離 |
+
+```sh
+cargo run --locked -- collect < fixtures/example.jsonl
+cargo run --locked -- report
+cargo run --locked -- evaluate
+cargo run --locked -- promote --approve
+cargo run --locked -- rollback
+cargo run --locked -- dream --limit 3
+cargo run --locked -- issues
+```
+
+`collect` は `event_id`、`source`、`area`、`code` の記号だけを受け付けます。入力履歴、個人情報、生ログは送らないでください。既存の Python 版 SQLite は直接開かず、この版の新しいDBを使います。
+
+### Swarm Harness
+
+```sh
+cargo run --locked -- swarm-plan --harness ../swarm-harness/swarm-run.mjs --repo . --task "Review tests"
+cargo run --locked -- swarm-import /path/to/run-id/board.jsonl
+cargo run --locked -- board --run run-id
+cargo run --locked -- board --source-log /path/to/run-id/board.jsonl --follow
+```
+
+`swarm-plan` のみ Node.js と別途取得した信頼済み Harness が必要です。実モデルは起動しません。`check-merge` と `check-release` は標準入力のJSONから可否を返すだけで、GitHubや配布先への操作は行いません。ライブのエージェント監査、Computer Use、自己修正コードの自動採用、実リリースは未接続です。設計は [設計メモ](docs/design.md)、比較対象は [先行事例](docs/prior-art.md) を参照。
+
+## 検証
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked
 cargo test --locked
+node --test tests/*.test.mjs  # ブラウザ用JSアダプタのみ
 ```
-
-## チームで決めること
-
-- 誰のどんな困りごとを解くか
-- 発表で実演する一番小さい体験は何か
-- 何を担当し、何を今回は作らないか
-
-作業はブランチに分け、PRには変更内容と動作確認の結果を書きます。APIキーなどはコミットせず、必要になった時点で共有方法を決めます。

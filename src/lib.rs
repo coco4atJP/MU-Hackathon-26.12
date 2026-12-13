@@ -1,1 +1,6 @@
-//! ハッカソン用の空のクレート。アプリ構成を決めてから実装を追加する。
+//! The locally observable Software RSI Factory prototype.
+pub mod board;
+pub mod core;
+pub mod feedback;
+pub mod http;
+pub mod runtime;
