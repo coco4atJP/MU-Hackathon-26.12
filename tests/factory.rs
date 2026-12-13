@@ -303,3 +303,27 @@ fn decision_model_can_be_replaced_without_changing_evidence() {
         scoped["product_candidates"][0]["evidence_ids"]
     );
 }
+
+#[test]
+fn dashboard_work_order_view_is_read_only_and_aggregate() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("orders.sqlite");
+    let mut c = core::db(&db).unwrap();
+    core::collect(&mut c, core::EXAMPLE).unwrap();
+    core::sync(&mut c).unwrap();
+    let issue = core::issues(&c, "", 1).unwrap();
+    let id = core::work_orders::enqueue(
+        &mut c,
+        issue[0]["id"].as_str().unwrap(),
+        &"1".repeat(40),
+        "A private expected behavior",
+        &["product.rs"],
+        2,
+    )
+    .unwrap();
+    let view = http::snapshot(&db, "").unwrap();
+    assert_eq!(view["work_orders"]["total"], 1);
+    assert_eq!(view["work_orders"]["verified"], 0);
+    assert!(!view.to_string().contains(&id));
+    assert!(!view.to_string().contains("A private expected behavior"));
+}

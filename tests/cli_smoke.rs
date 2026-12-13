@@ -74,3 +74,81 @@ fn approval_and_rollback_work_across_cli_invocations() {
         2
     );
 }
+
+#[test]
+fn swarm_demo_requeues_and_merges_without_external_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = success(factory(dir.path(), &["swarm-demo"], None));
+    assert_eq!(output["mode"], "offline-fixture");
+    assert_eq!(output["personas_available"], 20);
+    assert_eq!(output["baseline_passed"], false);
+    assert_eq!(output["attempts"][0]["passed"], false);
+    assert_eq!(output["attempts"][1]["passed"], true);
+    assert_eq!(output["merged_revision"], output["attempts"][1]["head"]);
+    assert_eq!(output["order"]["state"], "verified");
+    assert_eq!(output["staging_passed"], true);
+    assert_eq!(output["local_release_tag"], Value::Null);
+    assert_eq!(output["external_writes"], 0);
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+
+    let auto = success(factory(dir.path(), &["swarm-demo", "--auto-release"], None));
+    assert_eq!(auto["local_release_tag"], "demo-v0.1.0");
+    assert_eq!(auto["external_writes"], 0);
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn local_policy_requires_human_review_even_after_successful_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = include_bytes!("../fixtures/delivery-policy.toml");
+    std::fs::write(dir.path().join("policy.toml"), bytes).unwrap();
+    let output = success(factory(
+        dir.path(),
+        &["swarm-demo", "--policy", "policy.toml"],
+        None,
+    ));
+    assert_eq!(output["order"]["state"], "verified");
+    assert_eq!(output["merge"]["status"], "needs-approval");
+    assert_eq!(output["merged_revision"], Value::Null);
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn pilot_runs_separate_workers_retries_and_recovers_a_verified_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = format!("{}/workers/basket_solver.py", env!("CARGO_MANIFEST_DIR"));
+    let r = success(factory(dir.path(), &["pilot-report"], None));
+    assert_eq!(r["added"], true);
+    assert_eq!(
+        success(factory(dir.path(), &["pilot-report"], None))["added"],
+        false
+    );
+    let r = success(factory(
+        dir.path(),
+        &["pilot-run", "--worker", &worker],
+        None,
+    ));
+    assert_eq!(r["attempts"][0]["rule"], "subtract-two");
+    assert_eq!(r["attempts"][0]["failed_case"]["removed"], 0);
+    assert_eq!(r["attempts"][1]["rule"], "subtract-removed");
+    assert_eq!(r["order"]["state"], "verified");
+    assert_eq!(r["production"], "disabled");
+    assert_eq!(r["external_writes"], 0);
+    let cached = success(factory(
+        dir.path(),
+        &["pilot-run", "--worker", "/missing"],
+        None,
+    ));
+    assert_eq!(cached["already_processed"], true);
+    assert_eq!(r["local_merge"], cached["local_merge"]);
+    let db = rusqlite::Connection::open(dir.path().join("factory-rust.sqlite3")).unwrap();
+    db.execute("DELETE FROM pilot_outcomes", []).unwrap();
+    let recovered = success(factory(
+        dir.path(),
+        &["pilot-run", "--worker", "/missing"],
+        None,
+    ));
+    assert_eq!(r["local_merge"], recovered["local_merge"]);
+    assert_eq!(r["order"], recovered["order"]);
+}

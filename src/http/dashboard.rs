@@ -79,8 +79,8 @@ fn render(s: &Value, replay: &Value, lan: bool, after: &str) -> String {
 <section aria-labelledby="line"><div class="sectionhead"><h2 id="line">製品ライン</h2><span>実際の運用データ</span></div>
 <ol class="line"><li><small>01　取り込み</small><strong>{}</strong><p>窓口からの報告</p></li>
 <li><small>02　分類・キュー</small><strong>{}</strong><p>分類待ち / 要調査 {}</p></li>
-<li><small>03　Swarm</small><strong>{}</strong><p>ボード受信 / 読込エラー {}</p></li>
-<li><small>04　リリース</small><strong class="muted">未接続</strong><p>自動配布なし</p></li></ol></section>
+<li><small>03　Swarm</small><strong>{}</strong><p>作業票 {}/ 検証済み {} · 読込エラー {}</p></li>
+<li><small>04　リリース</small><strong>{}</strong><p>承認待ち · 外部配布は未接続</p></li></ol></section>
 <section aria-labelledby="rsi" class="rsi"><div class="sectionhead"><h2 id="rsi">工場自身の改善</h2><span>RSI</span></div>
 <div class="rsi-body"><div><h3>Dreaming</h3><p>合成プローブの指摘 <strong>{}</strong> 件</p>
 <p>最終実行 <time>{}</time></p></div>
@@ -96,7 +96,10 @@ fn render(s: &Value, replay: &Value, lan: bool, after: &str) -> String {
         n(&s["issues"]["needs-triage"]),
         n(&s["issues"]["investigate"]),
         n(&s["board_total"]),
+        n(&s["work_orders"]["total"]),
+        n(&s["work_orders"]["verified"]),
         n(&s["import_errors"]),
+        n(&s["release_candidates"]["pending"]),
         n(&s["dream_findings"]),
         fmt_time(&s["last_dream"]),
         esc(&replay["evaluation"]["baseline"]),

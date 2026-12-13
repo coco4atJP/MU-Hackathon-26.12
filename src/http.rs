@@ -164,7 +164,8 @@ pub fn snapshot(path: &Path, after: &str) -> Result<Value> {
 }
 fn snapshot_for(path: &Path, after: &str, lan: bool) -> Result<Value> {
     let mut s = json!({"heartbeat":null,"last_dream":null,"import_errors":0,"issues":{},
-        "policy":null,"feedback_total":0,"dream_findings":0,"board_total":0});
+        "policy":null,"feedback_total":0,"dream_findings":0,"board_total":0,
+        "work_orders":{},"release_candidates":{}});
     if !lan {
         s.as_object_mut().unwrap().extend(
             json!({"feedback_ports":{},"events":[],"issue_items":[],"next":null})
@@ -212,6 +213,28 @@ fn snapshot_for(path: &Path, after: &str, lan: bool) -> Result<Value> {
         ("board_total", "SELECT COUNT(*) FROM swarm_board"),
     ] {
         s[key] = json!(t.query_row(sql, [], |r| r.get::<_, i64>(0))?);
+    }
+    for (table, sql) in [
+        (
+            "work_orders",
+            "SELECT 'total',COUNT(*) FROM work_orders UNION ALL
+           SELECT 'verified',COUNT(DISTINCT order_id) FROM work_log
+           WHERE json_extract(entry,'$.event')='tested'
+             AND json_extract(entry,'$.outcome')='passed'",
+        ),
+        (
+            "release_candidates",
+            "SELECT state,COUNT(*) FROM release_candidates GROUP BY state",
+        ),
+    ] {
+        let exists: bool = t.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+            [table],
+            |r| r.get(0),
+        )?;
+        if exists {
+            s[table] = json!(counts(&t, sql)?);
+        }
     }
     if lan {
         return Ok(s);

@@ -34,6 +34,10 @@ jobs:
         run: cargo test --locked
       - name: Test browser adapters
         run: node --test tests/*.test.mjs
+      - name: Verify unattended staging and restart
+        run: bash tests/pilot-service-smoke.sh "$PWD/target/debug/factory"
+      - name: Verify production release command against offline fixtures
+        run: python3 tests/release-workflow-smoke.py
       - name: Verify existing product integration
         run: node tests/observation-smoke.mjs
       - name: Verify LAN dashboard boundaries
