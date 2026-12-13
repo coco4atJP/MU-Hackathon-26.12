@@ -10,6 +10,8 @@ use std::{
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const APP: &str = include_str!("product.mjs");
+const OBSERVATION: &str = include_str!("../adapters/observation.mjs");
+const FRICTION: &str = include_str!("../adapters/browser-friction.mjs");
 const ADAPTER: &str = include_str!("../adapters/user-feedback.mjs");
 const CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'";
 
@@ -69,7 +71,11 @@ pub fn product(path: &Path, port: u16) -> Result<()> {
         "Factory · サンプル製品",
         &format!(
             r#"<small>FACTORY / EXAMPLE PRODUCT</small><h1>報告窓口のデモ</h1>
-        <p>選んだ項目だけを送ります。氏名・入力テキスト・操作履歴は送信しません。</p>{sections}<script type="module" src="/app.mjs"></script>"#
+        <p>報告は選んだ項目だけを送ります。氏名や入力テキストは送りません。</p>{sections}
+        <section id="signal-demo"><h2>任意の操作シグナル</h2>
+        <label><input type="checkbox" id="signal-consent"> デモの保存操作で、連打と操作不能の種類だけを送る</label>
+        <p><button id="signal-press" type="button">保存ボタン（テスト）</button>
+        <button id="signal-blocked" type="button">保存ができない状態を試す</button></p></section><script type="module" src="/app.mjs"></script>"#
         ),
     );
     let (server, host) = listen(Ipv4Addr::LOCALHOST, port)?;
@@ -82,9 +88,14 @@ pub fn product(path: &Path, port: u16) -> Result<()> {
         let (status, kind, body) = match (request.method(), request.url()) {
             (&Method::Get, "/") => (200, "text/html", html.clone()),
             (&Method::Get, "/app.mjs") => (200, "text/javascript", APP.into()),
-            (&Method::Get, "/feedback.mjs") => (200, "text/javascript", ADAPTER.into()),
+            (&Method::Get, "/feedback.mjs" | "/user-feedback.mjs") => {
+                (200, "text/javascript", ADAPTER.into())
+            }
+            (&Method::Get, "/observation.mjs") => (200, "text/javascript", OBSERVATION.into()),
+            (&Method::Get, "/browser-friction.mjs") => (200, "text/javascript", FRICTION.into()),
             (&Method::Get, "/ports") => (200, "application/json", manifest.clone()),
-            (&Method::Post, "/api/feedback") => {
+            (&Method::Post, route @ ("/api/feedback" | "/api/observation")) => {
+                let observation = route == "/api/observation";
                 let failure = json!({"accepted":false}).to_string();
                 let valid_length = unique_header(&request, "Content-Length")
                     .and_then(|n| n.parse::<usize>().ok())
@@ -100,8 +111,13 @@ pub fn product(path: &Path, port: u16) -> Result<()> {
                 }) {
                     (415, "application/json", failure)
                 } else {
-                    let val = core::read_json(request.as_reader(), 1024)
-                        .and_then(|f| feedback::accept(&mut core::db(path)?, &m, f));
+                    let val = if observation {
+                        core::read_json(request.as_reader(), 1024)
+                            .and_then(|f| feedback::observe(&mut core::db(path)?, &m, f))
+                    } else {
+                        core::read_json(request.as_reader(), 1024)
+                            .and_then(|f| feedback::accept(&mut core::db(path)?, &m, f))
+                    };
                     match val {
                         Ok(v) => (200, "application/json", v.to_string()),
                         Err(e) if e.downcast_ref::<rusqlite::Error>().is_some() => {

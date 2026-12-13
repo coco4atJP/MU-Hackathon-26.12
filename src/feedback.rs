@@ -57,10 +57,7 @@ pub fn load(path: &Path) -> Result<Manifest> {
     parse(&raw)
 }
 pub fn accept(c: &mut Connection, m: &Manifest, f: Feedback) -> Result<Value> {
-    ensure!(
-        uuid::Uuid::parse_str(&f.id).is_ok_and(|u| u.hyphenated().to_string() == f.id),
-        "invalid feedback id"
-    );
+    validate_id(&f.id)?;
     let p = m
         .ports
         .get(&f.port)
@@ -68,14 +65,7 @@ pub fn accept(c: &mut Connection, m: &Manifest, f: Feedback) -> Result<Value> {
         .context("feedback port or reason is not allowed")?;
     let id = format!("feedback-{}", f.id);
     let t = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    t.execute(
-        "INSERT OR IGNORE INTO feedback_product VALUES(1,?)",
-        [&m.product],
-    )?;
-    let product: String = t.query_row("SELECT name FROM feedback_product WHERE id=1", [], |r| {
-        r.get(0)
-    })?;
-    ensure!(product == m.product, "database belongs to another product");
+    bind_product(&t, &m.product)?;
     let added = put(
         &t,
         &Event {
@@ -105,4 +95,61 @@ pub fn accept(c: &mut Connection, m: &Manifest, f: Feedback) -> Result<Value> {
     }
     t.commit()?;
     Ok(json!({"accepted":true,"duplicate":!added}))
+}
+
+fn validate_id(id: &str) -> Result<()> {
+    ensure!(
+        uuid::Uuid::parse_str(id).is_ok_and(|u| u.hyphenated().to_string() == id),
+        "invalid observation id"
+    );
+    Ok(())
+}
+
+fn bind_product(t: &Connection, name: &str) -> Result<()> {
+    t.execute("INSERT OR IGNORE INTO feedback_product VALUES(1,?)", [name])?;
+    let product: String = t.query_row("SELECT name FROM feedback_product WHERE id=1", [], |r| {
+        r.get(0)
+    })?;
+    ensure!(product == name, "database belongs to another product");
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Observation {
+    Feedback {
+        id: String,
+        port: String,
+        reason: String,
+    },
+    Interaction {
+        id: String,
+        port: String,
+        code: String,
+    },
+}
+
+pub fn observe(c: &mut Connection, m: &Manifest, input: Observation) -> Result<Value> {
+    match input {
+        Observation::Feedback { id, port, reason } => accept(c, m, Feedback { id, port, reason }),
+        Observation::Interaction { id, port, code } => {
+            validate_id(&id)?;
+            ensure!(
+                matches!(code.as_str(), "repeated-press" | "blocked-action"),
+                "unknown interaction code"
+            );
+            let p = m.ports.get(&port).context("unknown interaction port")?;
+            let event = Event {
+                event_id: format!("interaction-{id}"),
+                source: "interaction".into(),
+                area: p.area.clone(),
+                code,
+            };
+            let t = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            bind_product(&t, &m.product)?;
+            let added = put(&t, &event)?;
+            t.commit()?;
+            Ok(json!({"accepted":true,"duplicate":!added}))
+        }
+    }
 }

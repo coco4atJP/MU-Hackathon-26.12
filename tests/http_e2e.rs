@@ -142,6 +142,27 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
         serde_json::from_str::<Value>(&replay.1).unwrap()["duplicate"],
         true
     );
+    for module in [
+        "/observation.mjs",
+        "/browser-friction.mjs",
+        "/user-feedback.mjs",
+    ] {
+        assert_eq!(request(demo.1, "GET", module, None, "").unwrap().0, 200);
+    }
+    let signal = json!({"kind":"interaction","id":"12345678-1234-1234-1234-123456789abc","port":"save","code":"blocked-action"})
+        .to_string();
+    for (server, origin, code) in [
+        (demo.1, Some("https://outside.invalid"), 403),
+        (dash.1, Some(own.as_str()), 404),
+        (demo.1, Some(own.as_str()), 200),
+    ] {
+        assert_eq!(
+            request(server, "POST", "/api/observation", origin, &signal)
+                .unwrap()
+                .0,
+            code
+        );
+    }
     let status = |port| {
         let (code, data) = request(port, "GET", "/api/status", None, "")?;
         if code == 200 {

@@ -36,6 +36,10 @@ enum Action {
         #[arg(long)]
         manifest: PathBuf,
     },
+    Observe {
+        #[arg(long)]
+        manifest: PathBuf,
+    },
     Issues {
         #[arg(long, default_value = "")]
         after: String,
@@ -160,6 +164,11 @@ fn run(cli: Cli) -> Result<Option<Value>> {
             &feedback::load(&manifest)?,
             core::read_json(io::stdin().lock(), 1024)?,
         )?,
+        Action::Observe { manifest } => {
+            let manifest = feedback::load(&manifest)?;
+            let input = core::read_json(io::stdin().lock(), 1024)?;
+            feedback::observe(&mut open()?, &manifest, input)?
+        }
         Action::Issues { after, limit } => json!(core::issues(&open()?, &after, limit)?),
         Action::SwarmPlan {
             harness,
