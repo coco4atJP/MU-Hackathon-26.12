@@ -20,6 +20,33 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     Demo,
+    /// Run a disposable, network-free sample from report to verified local merge.
+    SwarmDemo {
+        /// Exercise automatic release as a tag in the disposable sample only.
+        #[arg(long)]
+        auto_release: bool,
+        /// Use an operator-owned TOML policy instead of the demo defaults.
+        #[arg(long, conflicts_with = "auto_release")]
+        policy: Option<PathBuf>,
+    },
+    /// List roles that can collaborate on factory work.
+    Personas,
+    /// Freeze a report into a durable and inspectable work order.
+    Enqueue {
+        issue: String,
+        #[arg(long)]
+        base: String,
+        #[arg(long)]
+        expected: String,
+        #[arg(long = "path", required = true)]
+        paths: Vec<String>,
+        #[arg(long, default_value_t = 3)]
+        max_attempts: u8,
+    },
+    /// Inspect a durable work order and its attempts.
+    WorkOrder {
+        id: String,
+    },
     Collect,
     Report,
     Evaluate,
@@ -131,6 +158,43 @@ fn run(cli: Cli) -> Result<Option<Value>> {
     let open = || core::db(&cli.db);
     let checked = match cli.command {
         Action::Demo => core::demo()?,
+        Action::SwarmDemo {
+            auto_release,
+            policy,
+        } => {
+            let mut config = if let Some(path) = policy {
+                let data = std::fs::read_to_string(path)?;
+                anyhow::ensure!(data.len() <= 65_536, "policy exceeds size limit");
+                toml::from_str(&data)?
+            } else {
+                core::governance::Policy::default()
+            };
+            if auto_release {
+                config.production = core::governance::Mode::Auto;
+            }
+            core::swarm_demo::run(config)?
+        }
+        Action::Personas => json!(core::personas::ROSTER),
+        Action::Enqueue {
+            issue,
+            base,
+            expected,
+            paths,
+            max_attempts,
+        } => {
+            let mut db = open()?;
+            let paths = paths.iter().map(String::as_str).collect::<Vec<_>>();
+            let id = core::work_orders::enqueue(
+                &mut db,
+                &issue,
+                &base,
+                &expected,
+                &paths,
+                max_attempts,
+            )?;
+            core::work_orders::status(&db, &id)?
+        }
+        Action::WorkOrder { id } => core::work_orders::status(&open()?, &id)?,
         Action::CheckMerge => {
             json!({"ready":core::read_json::<core::MergeCheck>(io::stdin().lock(),4096)?.ready()})
         }

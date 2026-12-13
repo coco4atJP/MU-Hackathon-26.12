@@ -71,3 +71,7 @@ cargo build --locked
 cargo test --locked
 node --test tests/*.test.mjs  # ブラウザ用JSアダプタのみ
 ```
+
+## 報告から修正・検証・マージまで
+
+`cargo run --locked -- swarm-demo` で、報告を起点に差し戻しと修正を経て一時Gitリポジトリへマージする縦切りを確認できます。[実行・監査・リリース](docs/factory-execution.md)
