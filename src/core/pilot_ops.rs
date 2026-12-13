@@ -79,14 +79,18 @@ impl Service {
 
     fn tick(&self, reproducer: &Path, proposer: &Path) -> Result<Value> {
         let c = db(&self.db_path)?;
-        let known: Option<String> = c.query_row(
-            "SELECT order_id FROM pilot_service WHERE singleton=1",
+        let known: (Option<String>, Option<u64>) = c.query_row(
+            "SELECT order_id,ready_at FROM pilot_service WHERE singleton=1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let now = || -> Result<u64> { Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()) };
-        if let Some(id) = known {
-            return self.stage(&id, now()?);
+        if let (Some(id), ready) = known {
+            return if ready.is_some() {
+                self.stage(&id, now()?)
+            } else {
+                Ok(json!({"state":"no-verified-change","order":id}))
+            };
         }
         if !pilot::queued(&self.db_path)? {
             return Ok(json!({"state":"waiting-for-report"}));
@@ -96,6 +100,14 @@ impl Service {
             .as_str()
             .context("pilot outcome has no order")?;
         if result["local_merge"].is_null() {
+            ensure!(
+                result["order"]["state"] == "exhausted",
+                "pilot did not finish"
+            );
+            c.execute(
+                "UPDATE pilot_service SET order_id=? WHERE singleton=1 AND order_id IS NULL",
+                [order],
+            )?;
             return Ok(json!({"state":"no-verified-change","order":order}));
         }
         let observed = now()?;
@@ -305,7 +317,15 @@ mod tests {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("workers/basket_solver.py");
         let s = Service::new(&db_path, &staging, 10)?;
         assert_eq!(s.tick(&script, &script)?["state"], "waiting-for-report");
-        pilot::report(&db_path)?;
+        super::super::put(
+            &db(&db_path)?,
+            &super::super::Event {
+                event_id: "pilot-basket-01".into(),
+                source: "human".into(),
+                area: "pilot-basket".into(),
+                code: "stale-count".into(),
+            },
+        )?;
         let result = pilot::run(&db_path, &script)?;
         let order = result["order"]["id"].as_str().unwrap();
         s.remember_merge(order, 25)?;
@@ -338,6 +358,38 @@ mod tests {
 
         fs::write(staged_path, "{}")?;
         assert!(s.stage(order, 75).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_pilot_stays_terminal_without_restarting_workers() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db_path = root.path().join("pilot.db");
+        let staging = root.path().join("staging");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("workers/basket_solver.py");
+        let failed = Path::new("/bin/false");
+        let s = Service::new(&db_path, &staging, 10)?;
+        pilot::report(&db_path)?;
+        assert!(s.tick(&script, failed).is_err());
+        let mut c = db(&db_path)?;
+        super::super::put(
+            &c,
+            &super::super::Event {
+                event_id: "later-evidence".into(),
+                source: "human".into(),
+                area: "pilot-basket".into(),
+                code: "stale-count".into(),
+            },
+        )?;
+        super::super::sync(&mut c)?;
+        for _ in 0..2 {
+            assert!(s.tick(&script, failed).is_err());
+        }
+        let terminal = s.tick(&script, failed)?;
+        assert_eq!(terminal["state"], "no-verified-change");
+        let s = Service::new(&db_path, &staging, 10)?;
+        assert_eq!(s.tick(failed, failed)?, terminal);
+        assert_eq!(staging.read_dir()?.count(), 0);
         Ok(())
     }
 }

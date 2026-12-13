@@ -2,6 +2,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 bin=${1:?pass the built Factory binary}
+worker=${2:-"$root/workers/basket_solver.py"}
 temp=$(mktemp -d)
 pid=
 cleanup() {
@@ -14,8 +15,8 @@ cleanup() {
 trap cleanup EXIT
 cmd=("$bin" --db "$temp/pilot.db")
 # Separate invocations even when using one implementation for both roles.
-args=(pilot-serve --reproducer "$root/workers/basket_solver.py"
-      --proposer "$root/workers/basket_solver.py" --staging-dir "$temp/staging"
+args=(pilot-serve --reproducer "$worker"
+      --proposer "$worker" --staging-dir "$temp/staging"
       --window-seconds 2 --poll-seconds 1)
 "${cmd[@]}" "${args[@]}" > "$temp/log" 2>&1 &
 pid=$!

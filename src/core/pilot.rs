@@ -76,42 +76,72 @@ pub(super) fn run_with_workers(
     reproduction_program: &Path,
     proposal_program: &Path,
 ) -> Result<Value> {
-    let mut lock_path = path.as_os_str().to_os_string();
+    let mut c = db(path)?;
+    let canonical = path.canonicalize().context("resolve pilot database")?;
+    let mut lock_path = canonical.as_os_str().to_os_string();
     lock_path.push(".pilot-lock");
     let mut guard = Connection::open(lock_path)?;
     guard.busy_timeout(std::time::Duration::ZERO)?;
     let _lock = guard
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .context("another pilot owns this database")?;
-    let mut c = db(path)?;
-    let issue: String = c
+    // Bind the fixed report before the first worker starts. Later inbox
+    // reclassification must never change an active order's identity or budget.
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pilot_outcomes (id TEXT PRIMARY KEY, result TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS pilot_dispatch (slot INTEGER PRIMARY KEY CHECK(slot=1), order_id TEXT NOT NULL);",
+    )?;
+    let prior: Option<String> = c
         .query_row(
-            "SELECT id FROM factory_issues WHERE area='pilot-basket' AND code='stale-count'
-         AND state!='inactive' AND EXISTS (SELECT 1 FROM events WHERE event_id='pilot-basket-01'
-           AND source='human' AND area='pilot-basket' AND code='stale-count')",
+            "SELECT order_id FROM pilot_dispatch WHERE slot=1",
             [],
             |r| r.get(0),
         )
-        .context("no pilot report: use pilot-report first")?;
-    // Never pass stored free text, files, tools, or credentials to the worker.
-    c.execute_batch(
-        "CREATE TABLE IF NOT EXISTS pilot_outcomes (id TEXT PRIMARY KEY, result TEXT NOT NULL)",
-    )?;
+        .optional()?;
     let g = SampleGit::new()?;
     let base = g.write_and_commit(FILE, Rule::ShowOriginal.source(), "Sample baseline")?;
     ensure!(
         !REPORT.passes(Rule::ShowOriginal),
         "baseline unexpectedly passes"
     );
-    let id = wo::enqueue(
-        &mut c,
-        &issue,
-        &base,
-        "Show remaining basket items",
-        &[FILE],
-        3,
-    )?;
+    let id = if let Some(prior) = prior {
+        prior
+    } else {
+        // Recover intake that stopped after the event but before the projection.
+        sync(&mut c)?;
+        let issue: String = c
+            .query_row(
+                "SELECT id FROM factory_issues WHERE area='pilot-basket' AND code='stale-count'
+         AND state!='inactive' AND EXISTS (SELECT 1 FROM events WHERE event_id='pilot-basket-01'
+           AND source='human' AND area='pilot-basket' AND code='stale-count')",
+                [],
+                |r| r.get(0),
+            )
+            .context("no pilot report: use pilot-report first")?;
+        wo::enqueue_with_binding(
+            &mut c,
+            &issue,
+            &base,
+            "Show remaining basket items",
+            &[FILE],
+            3,
+            |t, id| {
+                t.execute("INSERT INTO pilot_dispatch VALUES (1,?)", [id])?;
+                Ok(())
+            },
+        )?
+    };
     let mut old = wo::status(&c, &id)?;
+    let frozen = &old["snapshot"];
+    ensure!(
+        frozen["base"] == base
+            && frozen["area"] == "pilot-basket"
+            && frozen["code"] == "stale-count"
+            && frozen["expected"] == "Show remaining basket items"
+            && frozen["paths"] == json!([FILE])
+            && frozen["max_attempts"] == 3,
+        "stored sample dispatch does not match its fixed work contract"
+    );
     if let Some(receipt) = c
         .query_row("SELECT result FROM pilot_outcomes WHERE id=?", [&id], |r| {
             r.get::<_, String>(0)

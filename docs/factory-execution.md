@@ -94,10 +94,11 @@ target/debug/factory --db pilot-ops.sqlite3 pilot-report
 
 ## Factory 自体を GitHub Releases に出す
 
-初回だけ、リポジトリ管理者が Settings → Environments に `factory-production` を作り、既定ブランチのみに制限し、[必須レビュアー](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)を設定してください。承認を要件とする場合は、利用中のプランとリポジトリ可視性で必須レビュアーが使えることを確認し、使えない場合は公開経路を有効にしません。承認設定ができてから、その環境 **だけ** に環境シークレット `FACTORY_PRODUCTION_ENABLE` を値 `enabled` で登録します。リポジトリ・組織レベルには設定しません。
+この非公開の個人リポジトリで GitHub Environments の必須レビュアー機能に依存しないように、リポジトリ所有者本人が行う2つ目の手動実行を公開承認とします。新しいトークンや環境シークレットは不要です。
 
-1. Actions → **Release Factory binary** → **Run workflow**。既定ブランチと新しい `factory-v0.1.0` 形式の版名を選びます。初回リハーサルは `publish=false`。タグやリリースを作らず、テスト済み配布物だけが run に残ります。
-2. 実際に配布する run は `publish=true` で開始します。その run の Summary にあるコミットと SHA-256 を見て、**同じ run の production ジョブ** を承認します。リハーサルと公開用に別々の run を作った場合、確認対象は後者です。
-3. 承認後、同じ run の固定成果物を再取得・再検査し、GitHub Releases に Linux x86_64 向けの Factory と unit・運用手順を入れたアーカイブを出します。途中で失敗したら同じ run の失敗ジョブだけを再実行します。タグの指すコミットや配布ファイルのハッシュが違えば上書きせずに停止します。
+1. Actions → **Build Factory release candidate** → **Run workflow**。既定ブランチで新しい `factory-v0.1.0` 形式の版名を指定します。テスト済みの配布候補ができ、Summary に run ID・版名・コミット・SHA-256 が表示されます。この時点ではタグ・GitHub Release は作りません。
+2. 所有者本人が Actions → **Publish tested Factory release** を既定ブランチで開き、確認した run ID・版名・SHA-256 を入力して **Run workflow**。ほかのアカウントからの実行や、別の経路で作られた候補、未完了の候補、期限切れの成果物は公開しません。
+3. 指定した候補だけを再取得・再検査し、GitHub Releases に Linux x86_64 向けアーカイブを出します。途中で失敗したら同じ公開 run の失敗ジョブだけを再実行します。タグ・候補・配布ファイルが既存のものと違えば上書きせずに停止します。公開範囲はリポジトリの可視性に従い、既存の latest 指定は変更しません。
 
+アーカイブを空の作業ディレクトリで展開した場合、VM手順の `target/release/factory` を同梱の `./factory` に読み替えます。
 これは **Factory 本体の配布** です。既存製品への自動デプロイやVMへの自動更新は行いません。VM更新時は、セットアップ手順とバックアップを確認し、直前の配布物を残します。DB互換性がある場合は前のバイナリに戻せます。DB形式が変わった場合は停止して、旧バイナリとその版のDBバックアップをセットで復元します。
