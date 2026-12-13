@@ -76,6 +76,12 @@ enum Action {
     Dashboard {
         #[arg(long, default_value_t = 8787)]
         port: u16,
+        /// Private IPv4 address on the VM; defaults to loopback with full details.
+        #[arg(long, requires = "lan_cidr")]
+        lan_ip: Option<std::net::Ipv4Addr>,
+        /// Allowed directly connected client subnet, e.g. 192.168.1.0/24.
+        #[arg(long, requires = "lan_ip")]
+        lan_cidr: Option<String>,
     },
     FeedbackDemo {
         #[arg(long, default_value_t = 8790)]
@@ -83,19 +89,6 @@ enum Action {
     },
     CheckMerge,
     CheckRelease,
-}
-fn demo() -> Result<Value> {
-    let mut c = core::db(std::path::Path::new(":memory:"))?;
-    let collection = core::collect(&mut c, core::EXAMPLE)?;
-    let before = core::report(&c)?;
-    let evaluation = core::evaluate(&c)?;
-    let promotion = core::transition(&mut c, true, true)?;
-    let after = core::report(&c)?;
-    let rollback = core::transition(&mut c, false, false)?;
-    Ok(
-        json!({"collection":collection,"before":before,"evaluation":evaluation,"promotion":promotion,
-        "after":after,"rollback":rollback,"restored":core::report(&c)?}),
-    )
 }
 
 fn show_board(
@@ -137,15 +130,19 @@ fn run(cli: Cli) -> Result<Option<Value>> {
     // dashboard must never take this path.
     let open = || core::db(&cli.db);
     let checked = match cli.command {
-        Action::Demo => demo()?,
+        Action::Demo => core::demo()?,
         Action::CheckMerge => {
             json!({"ready":core::read_json::<core::MergeCheck>(io::stdin().lock(),4096)?.ready()})
         }
         Action::CheckRelease => {
             json!({"ready":core::read_json::<core::ReleaseCheck>(io::stdin().lock(),4096)?.ready()})
         }
-        Action::Dashboard { port } => {
-            http::dashboard(&cli.db, port)?;
+        Action::Dashboard {
+            port,
+            lan_ip,
+            lan_cidr,
+        } => {
+            http::dashboard(&cli.db, port, lan_ip.zip(lan_cidr.as_deref()))?;
             return Ok(None);
         }
         Action::FeedbackDemo { port } => {

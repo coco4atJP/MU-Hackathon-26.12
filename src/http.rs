@@ -2,7 +2,11 @@ use crate::{board, core, feedback};
 use anyhow::{Result, anyhow, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::Path,
+    time::Duration,
+};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const APP: &str = include_str!("product.mjs");
@@ -24,11 +28,11 @@ fn reply(request: Request, status: u16, kind: &str, body: String) {
     }
     let _ = request.respond(response);
 }
-fn listen(port: u16) -> Result<(Server, String)> {
+fn listen(ip: Ipv4Addr, port: u16) -> Result<(Server, String)> {
     ensure!(port > 0, "invalid port");
-    let host = format!("127.0.0.1:{port}");
-    let server = Server::http(&host).map_err(|e| anyhow!("{e}"))?;
-    Ok((server, host))
+    let addr = SocketAddr::from((ip, port));
+    let server = Server::http(addr).map_err(|e| anyhow!("{e}"))?;
+    Ok((server, addr.to_string()))
 }
 fn unique_header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
     let mut headers = request.headers().iter().filter(|h| h.field.equiv(name));
@@ -68,7 +72,7 @@ pub fn product(path: &Path, port: u16) -> Result<()> {
         <p>選んだ項目だけを送ります。氏名・入力テキスト・操作履歴は送信しません。</p>{sections}<script type="module" src="/app.mjs"></script>"#
         ),
     );
-    let (server, host) = listen(port)?;
+    let (server, host) = listen(Ipv4Addr::LOCALHOST, port)?;
     let origin = format!("http://{host}");
     for mut request in server.incoming_requests() {
         if unique_header(&request, "Host") != Some(host.as_str()) {
@@ -122,10 +126,21 @@ fn counts(c: &Connection, sql: &str) -> Result<Counts> {
     )
 }
 pub fn snapshot(path: &Path, after: &str) -> Result<Value> {
-    if !path.exists() {
-        return Ok(
-            json!({"heartbeat":null,"last_dream":null,"import_errors":0,"issues":{},"feedback_ports":{},"events":[],"issue_items":[],"next":null}),
+    snapshot_for(path, after, false)
+}
+fn snapshot_for(path: &Path, after: &str, lan: bool) -> Result<Value> {
+    let mut s = json!({"heartbeat":null,"last_dream":null,"import_errors":0,"issues":{},
+        "policy":null,"feedback_total":0,"dream_findings":0,"board_total":0});
+    if !lan {
+        s.as_object_mut().unwrap().extend(
+            json!({"feedback_ports":{},"events":[],"issue_items":[],"next":null})
+                .as_object()
+                .unwrap()
+                .clone(),
         );
+    }
+    if !path.exists() {
+        return Ok(s);
     }
     let mut c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     c.busy_timeout(Duration::from_secs(2))?;
@@ -149,6 +164,24 @@ pub fn snapshot(path: &Path, after: &str) -> Result<Value> {
         &t,
         "SELECT state,COUNT(*) FROM factory_issues GROUP BY state",
     )?;
+    s["heartbeat"] = json!(state.0);
+    s["last_dream"] = json!(state.1);
+    s["import_errors"] = json!(state.2);
+    s["issues"] = json!(issue_counts);
+    s["policy"] = json!(
+        t.query_row("SELECT policy FROM config WHERE slot=1", [], |r| r
+            .get::<_, String>(0))?
+    );
+    for (key, sql) in [
+        ("feedback_total", "SELECT COUNT(*) FROM feedback_receipts"),
+        ("dream_findings", "SELECT COUNT(*) FROM dream_findings"),
+        ("board_total", "SELECT COUNT(*) FROM swarm_board"),
+    ] {
+        s[key] = json!(t.query_row(sql, [], |r| r.get::<_, i64>(0))?);
+    }
+    if lan {
+        return Ok(s);
+    }
     let port_counts = counts(
         &t,
         "SELECT port,COUNT(*) AS n FROM feedback_receipts GROUP BY port ORDER BY n DESC,port LIMIT 24",
@@ -164,101 +197,11 @@ pub fn snapshot(path: &Path, after: &str) -> Result<Value> {
         None
     };
     let events = board::read(&t, None, 0, 25, true)?;
-    Ok(
-        json!({"heartbeat":state.0,"last_dream":state.1,"import_errors":state.2,
-        "issues":issue_counts,"feedback_ports":port_counts,"events":events,"issue_items":items,"next":next}),
-    )
+    s["feedback_ports"] = json!(port_counts);
+    s["events"] = json!(events);
+    s["issue_items"] = json!(items);
+    s["next"] = json!(next);
+    Ok(s)
 }
-fn render(s: &Value) -> String {
-    let escaped = |v: &Value| escape(v.as_str().unwrap_or_default());
-    let mut body =
-        String::from("<small>FACTORY / OBSERVATORY</small><h1>Software RSI Factory</h1>");
-    let live = s["heartbeat"]
-        .as_f64()
-        .map(|t| {
-            format!(
-                "最終更新から {} 秒",
-                ((chrono::Utc::now().timestamp() as f64 - t).max(0.0) as u64)
-            )
-        })
-        .unwrap_or("未起動".into());
-    let dream = s["last_dream"]
-        .as_f64()
-        .and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0))
-        .map(|t| t.format("%m/%d %H:%M:%S UTC").to_string())
-        .unwrap_or("未記録".into());
-    body += &format!(
-        "<section><b>常駐プロセス：</b>{live} · Dreaming：{dream} · 読めなかったボード：{}<br>分類待ち {} · 要調査 {}</section>",
-        s["import_errors"].as_u64().unwrap_or(0),
-        s["issues"]["needs-triage"].as_u64().unwrap_or(0),
-        s["issues"]["investigate"].as_u64().unwrap_or(0)
-    );
-    body += "<h2>窓口別の報告</h2><ul>";
-    if let Some(ports) = s["feedback_ports"].as_object() {
-        for (port, count) in ports {
-            body += &format!("<li>{} · {count}</li>", escape(port));
-        }
-    }
-    body += "</ul><h2>ローカル Issue</h2><section><table><tr><th>領域</th><th>症状</th><th>状態</th><th>根拠イベント</th></tr>";
-    for x in s["issue_items"].as_array().into_iter().flatten() {
-        let evidence = x["evidence_ids"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(&escaped)
-            .collect::<Vec<_>>()
-            .join(" · ");
-        body += &format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td><code>{evidence}</code></td></tr>",
-            escaped(&x["area"]),
-            escaped(&x["code"]),
-            escaped(&x["state"])
-        );
-    }
-    body += "</table></section>";
-    if let Some(next) = s["next"].as_str() {
-        body += &format!("<a href=\"/?after={}\">次の50件</a> ", escape(next));
-    }
-    body += "<a href=\"/\">最初のページを更新</a><h2>最近の実行イベント</h2><section><table><tr><th>時刻</th><th>Run</th><th>イベント</th><th>判定</th></tr>";
-    for x in s["events"].as_array().into_iter().flatten() {
-        body += &format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escaped(&x["at"]),
-            escaped(&x["run"]),
-            escaped(&x["event"]),
-            escaped(x.get("verdict").unwrap_or(&x["status"]))
-        );
-    }
-    body += "</table></section>";
-    page("Software RSI Factory", &body)
-}
-pub fn dashboard(path: &Path, port: u16) -> Result<()> {
-    let (server, host) = listen(port)?;
-    for request in server.incoming_requests() {
-        let (url, after) = request
-            .url()
-            .split_once("?after=")
-            .unwrap_or((request.url(), ""));
-        if unique_header(&request, "Host") != Some(host.as_str()) {
-            reply(request, 403, "text/plain", "Forbidden".into());
-        } else if request.method() != &Method::Get || !matches!(url, "/" | "/api/status") {
-            reply(request, 404, "text/plain", "Not found".into());
-        } else if !after.is_empty()
-            && (after.len() != 64 || !after.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            reply(request, 400, "text/plain", "Invalid cursor".into());
-        } else {
-            match snapshot(path, after) {
-                Ok(state) if url == "/" => reply(request, 200, "text/html", render(&state)),
-                Ok(state) => reply(request, 200, "application/json", state.to_string()),
-                Err(_) => reply(
-                    request,
-                    503,
-                    "text/plain",
-                    "Status temporarily unavailable".into(),
-                ),
-            }
-        }
-    }
-    Ok(())
-}
+mod dashboard;
+pub use dashboard::dashboard;

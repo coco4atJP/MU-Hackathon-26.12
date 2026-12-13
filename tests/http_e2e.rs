@@ -164,6 +164,12 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
             .1
             .contains("save-failed")
     );
+    let html = request(dash.1, "GET", "/", None, "").unwrap().1;
+    assert!(html.contains("常駐中"));
+    assert!(html.contains("固定の合成ケース"));
+    assert!(html.contains("2 件改善"));
+    assert_eq!(visible["policy"], "exact-v1");
+    assert_eq!(visible["feedback_total"], 1);
     assert_eq!(
         request(dash.1, "POST", "/api/status", None, "").unwrap().0,
         404

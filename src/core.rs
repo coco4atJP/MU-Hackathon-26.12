@@ -111,3 +111,18 @@ impl Policy {
 pub fn policy(c: &Connection) -> Result<String> {
     Ok(Policy::load(c)?.id().into())
 }
+
+/// Runs the fixed replay on a fresh database, never against operational data.
+pub fn demo() -> Result<serde_json::Value> {
+    let mut c = db(std::path::Path::new(":memory:"))?;
+    let collection = collect(&mut c, EXAMPLE)?;
+    let before = report(&c)?;
+    let evaluation = evaluate(&c)?;
+    let promotion = transition(&mut c, true, true)?;
+    let after = report(&c)?;
+    let rollback = transition(&mut c, false, false)?;
+    Ok(
+        serde_json::json!({"collection":collection,"before":before,"evaluation":evaluation,"promotion":promotion,
+        "after":after,"rollback":rollback,"restored":report(&c)?}),
+    )
+}

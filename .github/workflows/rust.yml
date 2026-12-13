@@ -34,3 +34,9 @@ jobs:
         run: cargo test --locked
       - name: Test browser adapters
         run: node --test tests/*.test.mjs
+      - name: Verify LAN dashboard boundaries
+        run: |
+          sudo ip address add 192.168.42.20/32 dev lo
+          sudo ip address add 192.168.42.21/32 dev lo
+          sudo ip address add 192.168.43.21/32 dev lo
+          bash tests/lan-smoke.sh
