@@ -1,9 +1,17 @@
 //! Public Factory API. Keep the CLI, adapters and daemon independent of module layout.
 mod decision;
 mod events;
+pub mod governance;
 mod inbox;
+pub mod personas;
+pub mod pilot;
+mod pilot_worker;
+pub mod release_ledger;
 mod rsi;
+mod sample_git;
+pub mod swarm_demo;
 mod triage;
+pub mod work_orders;
 
 pub use decision::{
     Baseline, Decision, DecisionModel, Difficulty, Level, MergeCheck, ReleaseCheck,
