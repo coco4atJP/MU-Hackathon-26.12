@@ -165,12 +165,15 @@ enum Action {
     Dashboard {
         #[arg(long, default_value_t = 8787)]
         port: u16,
-        /// Private IPv4 address on the VM; defaults to loopback with full details.
-        #[arg(long, requires = "lan_cidr")]
-        lan_ip: Option<std::net::Ipv4Addr>,
-        /// Allowed directly connected client subnet, e.g. 192.168.1.0/24.
-        #[arg(long, requires = "lan_ip")]
-        lan_cidr: Option<String>,
+        /// Explicit DNS name for the read-only dashboard behind a trusted local proxy.
+        #[arg(long, requires = "proxy_user")]
+        proxy_host: Option<String>,
+        /// Exact authenticated viewer identity; repeat to allow multiple viewers.
+        #[arg(long, requires = "proxy_host")]
+        proxy_user: Vec<String>,
+        /// Use Factory-Verified-User from a local OIDC proxy instead of Tailscale-User-Login.
+        #[arg(long, requires = "proxy_host")]
+        proxy_oidc: bool,
     },
     FeedbackDemo {
         #[arg(long, default_value_t = 8790)]
@@ -301,10 +304,14 @@ fn run(cli: Cli) -> Result<Option<Value>> {
         }
         Action::Dashboard {
             port,
-            lan_ip,
-            lan_cidr,
+            proxy_host,
+            proxy_user,
+            proxy_oidc,
         } => {
-            http::dashboard(&cli.db, port, lan_ip.zip(lan_cidr.as_deref()))?;
+            let proxy = proxy_host
+                .as_deref()
+                .map(|host| (host, proxy_user.as_slice(), proxy_oidc));
+            http::dashboard(&cli.db, port, proxy)?;
             return Ok(None);
         }
         Action::FeedbackDemo { port, manifest } => {
