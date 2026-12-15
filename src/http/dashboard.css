@@ -21,4 +21,12 @@ h2{font-size:1.12rem}h3{font-size:.97rem;margin-bottom:.45rem}
 code{color:var(--mint)}.rules code{color:var(--lilac)}a{color:var(--mint);text-underline-offset:.2em}a:focus-visible{outline:2px solid var(--mint);outline-offset:3px}
 .scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:.88rem}td,th{text-align:left;padding:.52rem 1rem;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}th{color:var(--sub)}tbody tr:last-child td{border-bottom:0}
 .ports{display:flex;flex-wrap:wrap;gap:.4rem 1.1rem;list-style:none;margin:.75rem 1rem;padding:0}nav{padding:0 1rem;display:flex;gap:1rem}nav:not(:empty){padding-block:.7rem}footer{font-size:.8rem}
-@media(max-width:660px){main{margin-top:1.5rem;width:calc(100% - 1.25rem)}.line{grid-template-columns:repeat(2,minmax(0,1fr))}.line li:nth-child(3){border-left:0}.line li:nth-child(n+3){border-top:1px solid var(--line)}.rsi-body{grid-template-columns:minmax(0,1fr)}.rsi-body>div+div{border-left:0;border-top:1px solid #4b435b}.deck .reload{margin-left:0}td,th{padding:.5rem}}
+.report-empty{padding:1rem;color:var(--sub);font-size:.88rem}
+.report-grid{margin:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+.report-grid>div{padding:.8rem 1rem;border-bottom:1px solid var(--line);min-width:0}
+.report-grid>div:nth-child(even):not(.report-wide){border-left:1px solid var(--line)}
+.report-grid>div:last-child{border-bottom:0}.report-wide{grid-column:1 / -1}
+.report-grid dt{color:var(--sub);font:.78rem/1.4 ui-monospace,monospace;margin-bottom:.25rem}
+.report-grid dd{margin:0;font-size:.9rem}.report-grid strong{font:700 1.25rem/1.1 ui-monospace,monospace;color:var(--mint)}
+.report-counts,.report-rules{display:flex;flex-wrap:wrap;gap:.35rem 1rem;list-style:none;margin:0;padding:0}
+@media(max-width:660px){main{margin-top:1.5rem;width:calc(100% - 1.25rem)}.line{grid-template-columns:repeat(2,minmax(0,1fr))}.line li:nth-child(3){border-left:0}.line li:nth-child(n+3){border-top:1px solid var(--line)}.rsi-body{grid-template-columns:minmax(0,1fr)}.rsi-body>div+div{border-left:0;border-top:1px solid #4b435b}.report-grid{grid-template-columns:minmax(0,1fr)}.report-grid>div:nth-child(even):not(.report-wide){border-left:0}.deck .reload{margin-left:0}td,th{padding:.5rem}}

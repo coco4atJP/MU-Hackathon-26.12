@@ -163,6 +163,13 @@ pub fn snapshot(path: &Path, after: &str) -> Result<Value> {
     snapshot_for(path, after, false)
 }
 fn snapshot_for(path: &Path, after: &str, lan: bool) -> Result<Value> {
+    Ok(snapshot_with_report(path, after, lan)?.0)
+}
+fn snapshot_with_report(
+    path: &Path,
+    after: &str,
+    lan: bool,
+) -> Result<(Value, Option<board::ProcessingReport>)> {
     let mut s = json!({"heartbeat":null,"last_dream":null,"import_errors":0,"issues":{},
         "policy":null,"feedback_total":0,"dream_findings":0,"board_total":0,
         "work_orders":{},"release_candidates":{}});
@@ -175,7 +182,7 @@ fn snapshot_for(path: &Path, after: &str, lan: bool) -> Result<Value> {
         );
     }
     if !path.exists() {
-        return Ok(s);
+        return Ok((s, None));
     }
     let mut c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     c.busy_timeout(Duration::from_secs(2))?;
@@ -237,7 +244,7 @@ fn snapshot_for(path: &Path, after: &str, lan: bool) -> Result<Value> {
         }
     }
     if lan {
-        return Ok(s);
+        return Ok((s, None));
     }
     let port_counts = counts(
         &t,
@@ -254,11 +261,12 @@ fn snapshot_for(path: &Path, after: &str, lan: bool) -> Result<Value> {
         None
     };
     let events = board::read(&t, None, 0, 25, true)?;
+    let report = board::latest_run_report(&t)?;
     s["feedback_ports"] = json!(port_counts);
     s["events"] = json!(events);
     s["issue_items"] = json!(items);
     s["next"] = json!(next);
-    Ok(s)
+    Ok((s, report))
 }
 mod dashboard;
 pub use dashboard::dashboard;

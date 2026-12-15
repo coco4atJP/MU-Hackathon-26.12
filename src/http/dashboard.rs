@@ -69,7 +69,50 @@ fn fmt_time(v: &Value) -> String {
         .unwrap_or_else(|| "未記録".into())
 }
 
-fn render(s: &Value, replay: &Value, aggregate: bool, after: &str) -> String {
+fn render_processing_report(out: &mut String, report: Option<&board::ProcessingReport>) {
+    out.push_str(
+        "<section aria-labelledby=\"processing-report\" class=\"report\"><div class=\"sectionhead\"><h2 id=\"processing-report\">処理レポート</h2><span>直近 Run</span></div>",
+    );
+    let Some(report) = report else {
+        out.push_str("<p class=\"report-empty\">まだ処理記録がありません</p></section>");
+        return;
+    };
+    let _ = write!(
+        out,
+        "<dl class=\"report-grid\"><div><dt>Run ID</dt><dd><code>{}</code></dd></div>\
+         <div><dt>開始時刻</dt><dd><time>{}</time></dd></div>\
+         <div><dt>イベント総数</dt><dd><strong>{}</strong> 件</dd></div>\
+         <div><dt>最後のイベント</dt><dd><code>{}</code> <time>{}</time></dd></div>\
+         <div class=\"report-wide\"><dt>イベント別件数</dt><dd><ul class=\"report-counts\">",
+        escape(&report.run),
+        escape(&report.started_at),
+        report.event_total,
+        escape(&report.last_event),
+        escape(&report.last_at),
+    );
+    for (event, count) in &report.event_counts {
+        let _ = write!(out, "<li><code>{}</code> {count}</li>", escape(event));
+    }
+    out.push_str("</ul></dd></div>");
+    if !report.learned_rules.is_empty() {
+        out.push_str(
+            "<div class=\"report-wide\"><dt>学んだルール</dt><dd><ul class=\"report-rules\">",
+        );
+        for rule in &report.learned_rules {
+            let _ = write!(out, "<li><code>{}</code></li>", escape(rule));
+        }
+        out.push_str("</ul></dd></div>");
+    }
+    out.push_str("</dl></section>");
+}
+
+fn render(
+    s: &Value,
+    report: Option<&board::ProcessingReport>,
+    replay: &Value,
+    aggregate: bool,
+    after: &str,
+) -> String {
     let esc = |v: &Value| escape(v.as_str().unwrap_or("—"));
     let n = |v: &Value| v.as_u64().unwrap_or(0);
     let count = |v: &Value| v.as_array().map_or(0, Vec::len);
@@ -137,6 +180,7 @@ fn render(s: &Value, replay: &Value, aggregate: bool, after: &str) -> String {
     if aggregate {
         out.push_str("<footer>集計ビューには報告内容・根拠ID・実行ログを表示しません。</footer>");
     } else {
+        render_processing_report(&mut out, report);
         out.push_str(
             "<section><div class=\"sectionhead\"><h2>窓口別の報告</h2></div><ul class=\"ports\">",
         );
@@ -227,12 +271,12 @@ pub fn dashboard(
         {
             reply(request, 400, "text/plain", "Invalid cursor".into());
         } else {
-            match snapshot_for(path, after, aggregate) {
-                Ok(state) if url == "/" => {
-                    let body = render(&state, &replay, aggregate, after);
+            match snapshot_with_report(path, after, aggregate) {
+                Ok((state, report)) if url == "/" => {
+                    let body = render(&state, report.as_ref(), &replay, aggregate, after);
                     reply(request, 200, "text/html", body);
                 }
-                Ok(state) => reply(request, 200, "application/json", state.to_string()),
+                Ok((state, _)) => reply(request, 200, "application/json", state.to_string()),
                 Err(_) => reply(
                     request,
                     503,
@@ -278,12 +322,187 @@ mod tests {
             assert!(aggregate.get(key).is_none());
         }
         let replay = core::demo()?;
-        let shown = render(&aggregate, &replay, true, "");
+        let shown = render(&aggregate, None, &replay, true, "");
         assert!(shown.contains("固定の合成ケース"));
         assert!(shown.contains("2 件改善"));
         assert!(!shown.contains("demo-01"));
         assert!(!shown.contains("根拠イベント"));
+        assert!(!shown.contains("処理レポート"));
         assert_eq!(snapshot_for(&path, "", true)?["policy"], core::BASE);
+        Ok(())
+    }
+
+    #[test]
+    fn processing_report_shows_empty_message_when_board_has_no_records() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let _ = core::db(&path)?;
+        let (state, report) = snapshot_with_report(&path, "", false)?;
+        assert!(report.is_none());
+        let html = render(&state, report.as_ref(), &core::demo()?, false, "");
+        assert!(html.contains("処理レポート"));
+        assert!(html.contains("まだ処理記録がありません"));
+        assert!(!html.contains("学んだルール"));
+        assert!(html.contains("03　Swarm"));
+        Ok(())
+    }
+
+    #[test]
+    fn processing_report_aggregates_only_latest_run_and_handles_invalid_details() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let c = core::db(&path)?;
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![
+                "run-old",
+                "harness",
+                1,
+                "2026-12-10T00:00:00Z",
+                "run_start",
+                r#"{"learned_rule":"old-rule-must-not-leak"}"#
+            ],
+        )?;
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![
+                "run-old",
+                "harness",
+                2,
+                "2026-12-10T00:01:00Z",
+                "verdict",
+                r#"{"verdict":"passed"}"#
+            ],
+        )?;
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![
+                "run-new",
+                "harness",
+                1,
+                "2026-12-11T09:00:00Z",
+                "run_start",
+                ""
+            ],
+        )?;
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![
+                "run-new",
+                "harness",
+                2,
+                "2026-12-11T09:01:00Z",
+                "lane_done",
+                "not-json"
+            ],
+        )?;
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![
+                "run-new",
+                "harness",
+                3,
+                "2026-12-11T09:02:00Z",
+                "lane_done",
+                "[]"
+            ],
+        )?;
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![
+                "run-new",
+                "harness",
+                4,
+                "2026-12-11T09:03:00Z",
+                "run_end",
+                r#"{"status":"planned"}"#
+            ],
+        )?;
+
+        let (state, report) = snapshot_with_report(&path, "", false)?;
+        assert_eq!(state["board_total"], 6);
+        let report = report.expect("latest run report");
+        assert_eq!(report.run, "run-new");
+        assert_eq!(report.started_at, "2026-12-11T09:00:00Z");
+        assert_eq!(report.event_total, 4);
+        assert_eq!(
+            report.event_counts,
+            vec![
+                ("run_start".into(), 1),
+                ("lane_done".into(), 2),
+                ("run_end".into(), 1),
+            ]
+        );
+        assert_eq!(report.last_event, "run_end");
+        assert_eq!(report.last_at, "2026-12-11T09:03:00Z");
+        assert!(report.learned_rules.is_empty());
+
+        let replay = core::demo()?;
+        let html = render(&state, Some(&report), &replay, false, "");
+        assert!(html.contains("run-new"));
+        assert!(html.contains("2026-12-11T09:00:00Z"));
+        assert!(html.contains("<strong>4</strong> 件"));
+        assert!(html.contains("<li><code>lane_done</code> 2</li>"));
+        assert!(html.contains("<code>run_end</code> <time>2026-12-11T09:03:00Z</time>"));
+        assert!(!html.contains("学んだルール"));
+        assert!(!html.contains("old-rule-must-not-leak"));
+        assert!(html.contains("03　Swarm</small><strong>6</strong>"));
+
+        let (_, agg_report) = snapshot_with_report(&path, "", true)?;
+        assert!(agg_report.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn processing_report_renders_escaped_learned_rules_and_counts_over_25_events() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let c = core::db(&path)?;
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![
+                "run-many",
+                "harness",
+                1,
+                "2026-12-12T00:00:00Z",
+                "run_start",
+                r#"{"learned_rule":"check <edge> & verify"}"#
+            ],
+        )?;
+        for pos in 2..=30 {
+            let details = if pos == 30 {
+                r#"{"rules":["check <edge> & verify","keep-minimal"]}"#
+            } else {
+                "{}"
+            };
+            c.execute(
+                "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+                rusqlite::params![
+                    "run-many",
+                    "harness",
+                    pos,
+                    format!("2026-12-12T00:00:{pos:02}Z"),
+                    if pos == 30 { "run_end" } else { "lane_done" },
+                    details
+                ],
+            )?;
+        }
+        let (state, report) = snapshot_with_report(&path, "", false)?;
+        let report = report.expect("latest run report");
+        assert_eq!(report.event_total, 30);
+        assert_eq!(report.started_at, "2026-12-12T00:00:00Z");
+        assert_eq!(report.last_event, "run_end");
+        assert_eq!(report.last_at, "2026-12-12T00:00:30Z");
+        assert_eq!(
+            report.learned_rules,
+            vec!["check <edge> & verify", "keep-minimal"]
+        );
+
+        let html = render(&state, Some(&report), &core::demo()?, false, "");
+        assert!(html.contains("学んだルール"));
+        assert!(html.contains("check &lt;edge&gt; &amp; verify"));
+        assert!(html.contains("keep-minimal"));
+        assert!(html.contains("<strong>30</strong> 件"));
         Ok(())
     }
 }
