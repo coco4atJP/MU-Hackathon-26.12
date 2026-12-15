@@ -16,6 +16,7 @@ runner = r"""
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { basename } from 'node:path';
+import { spawn } from 'node:child_process';
 assert.deepEqual(process.argv.slice(2).filter((_, i) => i !== 1), ['--spec', '--json']);
 const s = JSON.parse(readFileSync(process.argv[3], 'utf8'));
 assert.equal(s.permissions, 'readonly');
@@ -28,6 +29,11 @@ assert.equal(s.lanes.length, 1);
 assert.equal(s.lanes[0].name, 'basket-proposal');
 assert.notEqual(process.env.HOME, process.env.PI_CODING_AGENT_DIR);
 assert.equal(process.env.FACTORY_MODEL_CONFIG, undefined);
+const pi = spawn('pi', ['--version']);
+const timer = setTimeout(() => pi.kill('SIGKILL'), 2500);
+const code = await new Promise(resolve => pi.on('close', resolve));
+clearTimeout(timer);
+assert.equal(code, 0, 'Pi must see EOF even when Harness leaves the stdin pipe open');
 const seat = s.team.workers[0];
 if (seat.model === 'exit') process.exit(4);
 const lane = {
@@ -55,13 +61,16 @@ with tempfile.TemporaryDirectory() as temp:
     model = base / "swarm.json"
     (base / "swarm-run.mjs").write_text(runner)
     (base / "pi-config").mkdir()
+    fake_pi = base / "pi-fixture"
+    fake_pi.write_text("#!/usr/bin/python3\nimport sys\nassert sys.stdin.read() == ''\n")
+    fake_pi.chmod(0o700)
     node = shutil.which("node")
     assert node
 
     def config(id):
         model.write_text(json.dumps({
             "model": id, "harness": "swarm-run.mjs", "node": node,
-            "pi": "/bin/false", "pi_agent_dir": "pi-config",
+            "pi": str(fake_pi), "pi_agent_dir": "pi-config",
         }))
 
     probe = ("model-check", "--worker", worker, "--model-config", model)

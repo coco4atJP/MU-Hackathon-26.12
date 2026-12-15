@@ -68,7 +68,8 @@ def run(cfg, data):
         (bins / "node").symlink_to(node)
         shim = bins / "pi"
         # Keep the upstream Pi adapter, but narrow its read-only tool list to
-        # no tools; disable Pi's optional ambient resources for this sample.
+        # no tools. The upstream runner leaves child stdin open; Pi's
+        # non-interactive reader needs EOF before it will send its prompt.
         shim.write_text(
             "#!/usr/bin/python3\nimport os, sys\n"
             f"bin_path = {str(pi)!r}\n"
@@ -79,6 +80,9 @@ def run(cfg, data):
             "if args != ['--version']:\n"
             "    args += ['--no-tools', '--no-extensions', '--no-mcp', "
             "'--no-skills', '--no-prompt-templates', '--no-context-files', '--system-prompt', 'Answer the synthetic task exactly in the requested format. Do not use tools.']\n"
+            "fd = os.open(os.devnull, os.O_RDONLY)\n"
+            "os.dup2(fd, 0)\n"
+            "os.close(fd)\n"
             "os.execv(bin_path, [bin_path, *args])\n",
             encoding="utf-8",
         )
@@ -111,6 +115,7 @@ def run(cfg, data):
             "SWARM_RUNS_DIR": str(base / "runs"),
             "GIT_CEILING_DIRECTORIES": str(base),
             "PI_CODING_AGENT_DIR": str(agent_dir),
+            "PI_SKIP_VERSION_CHECK": "1",
         }
         with tempfile.TemporaryFile() as output:
             with subprocess.Popen(
