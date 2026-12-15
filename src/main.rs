@@ -115,6 +115,15 @@ enum Action {
         manifest: PathBuf,
     },
     Issues {
+        /// Operator-owned OpenAI-compatible connection settings for advisory triage.
+        #[arg(long, requires_all = ["decision_worker", "decision_signal_map"])]
+        decision_config: Option<PathBuf>,
+        #[arg(long, requires = "decision_config")]
+        decision_worker: Option<PathBuf>,
+        #[arg(long, requires = "decision_config")]
+        decision_signal_map: Option<PathBuf>,
+        #[arg(long, requires = "decision_config")]
+        decision_limit: Option<usize>,
         #[arg(long, default_value = "")]
         after: String,
         #[arg(long, default_value_t = 100)]
@@ -326,7 +335,23 @@ fn run(cli: Cli) -> Result<Option<Value>> {
             let input = core::read_json(io::stdin().lock(), 1024)?;
             feedback::observe_runtime(&mut open()?, &manifest, input)?
         }
-        Action::Issues { after, limit } => json!(core::issues(&open()?, &after, limit)?),
+        Action::Issues {
+            after,
+            limit,
+            decision_config,
+            decision_worker,
+            decision_signal_map,
+            decision_limit,
+        } => {
+            let mut issues = core::issues(&open()?, &after, limit)?;
+            if let (Some(config), Some(worker), Some(signals)) =
+                (decision_config, decision_worker, decision_signal_map)
+            {
+                core::AdvisoryTriage::new(&worker, &config, &signals)?
+                    .annotate_issues(&mut issues, decision_limit.unwrap_or(3))?;
+            }
+            json!(issues)
+        }
         Action::SwarmPlan {
             harness,
             repo,

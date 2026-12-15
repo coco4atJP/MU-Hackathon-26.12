@@ -1,7 +1,7 @@
 //! Pure queue selection and independent merge/release checks. No execution authority.
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Difficulty {
     Small,
@@ -10,7 +10,7 @@ pub enum Difficulty {
     Unknown,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Level {
     Low,
