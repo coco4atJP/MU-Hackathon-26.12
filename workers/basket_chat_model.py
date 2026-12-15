@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Tool-free OpenAI-compatible inference for the fixed basket proposal lane."""
+"""Tool-free OpenAI-compatible inference for explicit prompts and fixed basket proposals."""
 import ipaddress
 import json
 import os
@@ -76,6 +76,16 @@ def config():
 
 
 def payload(data, model):
+    if set(data) == {"role", "prompt"} and data["role"] == "prompt":
+        prompt = data["prompt"]
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > 512:
+            raise ValueError("invalid operator prompt")
+        return {
+            "model": model,
+            "stream": False,
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": prompt}],
+        }, None
     if set(data) != {"role", "reproduction", "failed", "attempted"} or data["role"] != "proposer":
         raise ValueError("only sample proposals are supported")
     witness(data["reproduction"])
@@ -109,7 +119,12 @@ def result(raw, choices):
     if (choice.get("finish_reason") != "stop" or message.get("tool_calls")
             or message.get("function_call") or message.get("refusal")):
         raise ValueError("completion was not a plain text proposal")
-    obj = decode(message["content"])
+    plain = message["content"]
+    if choices is None:
+        if not isinstance(plain, str) or not plain.strip() or len(plain.encode()) > 512:
+            raise ValueError("invalid model text")
+        return {"text": plain}
+    obj = decode(plain)
     if not isinstance(obj, dict) or set(obj) != {"rule"} or obj["rule"] not in choices:
         raise ValueError("invalid rule")
     return obj
@@ -123,7 +138,7 @@ def main():
     try:
         req, choices = payload(decode(read_bounded(sys.stdin.buffer, 4096)), model)
         request = Request(url, json.dumps(req).encode(), headers=headers)
-        with build_opener(ProxyHandler({}), NoRedirects()).open(request, timeout=32) as response:
+        with build_opener(ProxyHandler({}), NoRedirects()).open(request, timeout=110) as response:
             raw = read_bounded(response, 32768)
     except (ValueError, OSError, KeyError, TypeError):
         return 21

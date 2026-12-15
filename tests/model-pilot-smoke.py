@@ -23,6 +23,17 @@ class Endpoint(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert request["model"] == "fixture"
         assert request["stream"] is False and "tools" not in request
+        if len(request["messages"]) == 1:
+            assert request["messages"] == [{"role": "user", "content": "Say harbor."}]
+            answer = {"content": "harbor"}
+            if mode == "tool":
+                answer["tool_calls"] = [{"id": "fixture-tool"}]
+            body = json.dumps({"choices": [{"finish_reason": "stop", "message": answer}]})
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body.encode())
+            return
         task = json.loads(request["messages"][-1]["content"])
         assert set(task) == {"witness", "allowed_rules", "independent_failures_so_far"}
         calls.append(task)
@@ -46,8 +57,8 @@ class Endpoint(BaseHTTPRequestHandler):
         pass
 
 
-def cli(*args, fail=None):
-    run = subprocess.run([factory, *args], text=True, capture_output=True, timeout=50)
+def cli(*args, fail=None, input_text=None):
+    run = subprocess.run([factory, *args], input=input_text, text=True, capture_output=True, timeout=50)
     if fail:
         assert run.returncode != 0 and fail in run.stderr, run
         assert "fixture-key" not in run.stderr and "do-not-echo" not in run.stderr
@@ -70,6 +81,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server, tempfile.Tempora
     probe = ("model-check", "--worker", worker, "--model-config", cfg)
     assert cli(*probe)["state"] == "model-connected"
     cli("model-check", "--worker", solver, "--model-config", cfg, fail="did not confirm model inference")
+    prompt_db = temp / "must-remain-absent.sqlite3"
+    prompt = ("--db", prompt_db, "model-prompt", "--worker", worker, "--model-config", cfg)
+    assert cli(*prompt, input_text="Say harbor.") == {"state": "model-responded", "text": "harbor"}
+    assert not prompt_db.exists()
+    cli(*prompt, input_text="x" * 513, fail="at most 512 UTF-8 bytes")
+    mode = "tool"
+    cli(*prompt, input_text="Say harbor.", fail="invalid proposal")
+    mode = "normal"
     key.chmod(0o644)
     cli(*probe, fail="invalid model configuration")
     key.chmod(0o600)

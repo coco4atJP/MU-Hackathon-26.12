@@ -57,6 +57,9 @@ impl Witness {
 #[derive(Serialize)]
 #[serde(tag = "role", rename_all = "kebab-case")]
 pub(crate) enum Request<'a> {
+    Prompt {
+        prompt: &'a str,
+    },
     Reproducer {
         report: Witness,
     },
@@ -135,7 +138,8 @@ impl Worker {
             serde_json::to_writer(&mut stdin, request)?;
             stdin.write_all(b"\n")?;
             drop(stdin);
-            let Some(status) = child.wait_timeout(Duration::from_secs(45))? else {
+            let deadline = Duration::from_secs(if self.model_config.is_some() { 165 } else { 45 });
+            let Some(status) = child.wait_timeout(deadline)? else {
                 anyhow::bail!("worker timed out");
             };
             if !status.success() && self.model_config.is_some() {

@@ -48,7 +48,7 @@ jobs:
         run: |
           mkdir -p bundle package/deploy package/docs package/workers
           install -m 0755 target/release/factory package/factory
-          install -m 0755 workers/basket_solver.py workers/basket_chat_model.py package/workers/
+          install -m 0755 workers/basket_solver.py workers/basket_chat_model.py workers/basket_swarm_model.py package/workers/
           install -m 0644 deploy/factory{,-dashboard,-dashboard-lan,-pilot}.service package/deploy/
           install -m 0644 docs/vm.md docs/factory-execution.md package/docs/
           tar -C package --sort=name --mtime="@$(git show -s --format=%ct)" --owner=0 --group=0 --numeric-owner -cf - . | gzip -n > bundle/factory-linux-x86_64.tar.gz

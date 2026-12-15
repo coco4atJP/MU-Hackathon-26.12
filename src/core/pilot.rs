@@ -73,6 +73,28 @@ pub fn model_check(program: &Path, config: &Path) -> Result<Value> {
     Ok(json!({"state":"model-connected","probe":"synthetic-basket"}))
 }
 
+/// Run one explicitly supplied prompt; neither read from nor write to Factory storage.
+pub fn model_prompt(program: &Path, config: &Path, prompt: &str) -> Result<Value> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        source: String,
+        text: String,
+    }
+
+    ensure!(
+        !prompt.trim().is_empty() && prompt.len() <= 512,
+        "provide a nonempty prompt of at most 512 UTF-8 bytes on stdin"
+    );
+    let worker = Worker::new(program)?.with_model_config(Some(config))?;
+    let reply: Reply = worker.call(&Request::Prompt { prompt })?;
+    ensure!(
+        reply.source == "model" && !reply.text.trim().is_empty() && reply.text.len() <= 512,
+        "invalid model text response"
+    );
+    Ok(json!({"state":"model-responded","text":reply.text}))
+}
+
 pub(super) fn queued(path: &Path) -> Result<bool> {
     let c = db(path)?;
     Ok(c.query_row(

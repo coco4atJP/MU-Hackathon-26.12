@@ -104,6 +104,44 @@ config=/absolute/path/to/model.json
 
 同梱の systemd サービスはネットワークなしのソルバー運用のままです。モデル接続を試す場合は上記の明示起動を使ってください。サンプルの成功は実製品へのコード修正や本番リリースを意味しません。
 
+
+### API の応答だけを見る
+
+同じ API 設定で短い合成プロンプトを送れます。512 UTF-8 バイトまで。DB や製品ファイルを読み込まず、ツールも実行しません。送信されるのは標準入力なので、外部 API へ送る場合は秘密や利用者データを入れないでください。
+
+```sh
+printf '%s\n' 'Reply with the single word Harbor.' |
+  "$factory" model-prompt --worker workers/basket_chat_model.py --model-config "$config"
+```
+
+### 元の Swarm Harness から実モデルを実行する
+
+Node.js、Pi CLI（検証は 1.10.0）、[元の Swarm Harness](https://github.com/coco4atJP/swarm-harness/tree/578b19a12fbc869d18dfcaff3e6c04dc10add575) の信頼済みコピーを VM に用意します。Pi のモデル設定と認証は専用ディレクトリに分け、他用途の認証・プラグイン・コンテキストを共有しないでください。事前に [Pi のモデル設定手順](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) で対象モデルを設定します。
+
+`swarm-model.json` の例：
+
+```json
+{
+  "harness": "/opt/swarm-harness/swarm-run.mjs",
+  "node": "/usr/local/bin/node",
+  "pi": "/usr/local/bin/pi",
+  "pi_agent_dir": "/var/lib/software-factory/pi-agent",
+  "model": "local/basket-local"
+}
+```
+
+```sh
+swarm_config=/absolute/path/to/swarm-model.json
+"$factory" model-check --worker workers/basket_swarm_model.py --model-config "$swarm_config"
+
+"$factory" --db swarm-model-pilot.sqlite3 pilot-report
+"$factory" --db swarm-model-pilot.sqlite3 pilot-serve \
+  --reproducer workers/basket_solver.py --proposer workers/basket_swarm_model.py \
+  --model-config "$swarm_config" --staging-dir swarm-model-staging --window-seconds 5
+```
+
+この経路はドライランではありません。元の Harness が一時作業領域でツール・拡張・MCPを無効にして読み取り専用の Pi の提案担当を1席起動し、応答と生成トークン数を返します。成功ステータスだけ、空の応答、未許可の候補では通りません。接続失敗と不正な応答は既存の失敗処理へ入り、代替ソルバーへの自動切り替えや本番公開はしません。Harness 側のコミット・マージは使わず、Factory が候補の独立検証とローカルの検証用成果物を管理します。試すのは固定サンプルのみで、複数席の自律運用、実製品、専用の OS サンドボックスまでを意味しません。元の Harness 自体と Pi 設定は信頼済みのものを使ってください。
+
 ## 自動で拾って、検証環境まで出す
 
 専用DBを使い、まずターミナルを2つ開きます。Linux、Git、Python 3 が必要です。

@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -40,6 +40,13 @@ enum Action {
     },
     /// Verify the model connection using only a synthetic proposal (no database writes).
     ModelCheck {
+        #[arg(long)]
+        worker: PathBuf,
+        #[arg(long)]
+        model_config: PathBuf,
+    },
+    /// Send explicit stdin to an operator-selected model with no tools or DB writes.
+    ModelPrompt {
         #[arg(long)]
         worker: PathBuf,
         #[arg(long)]
@@ -228,6 +235,14 @@ fn run(cli: Cli) -> Result<Option<Value>> {
             worker,
             model_config,
         } => core::pilot::model_check(&worker, &model_config)?,
+        Action::ModelPrompt {
+            worker,
+            model_config,
+        } => {
+            let mut prompt = String::new();
+            io::stdin().take(513).read_to_string(&mut prompt)?;
+            core::pilot::model_prompt(&worker, &model_config, &prompt)?
+        }
         Action::PilotServe {
             reproducer,
             proposer,
