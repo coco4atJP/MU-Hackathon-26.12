@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 from basket_chat_model import decode, payload, read_bounded
-from basket_solver import RULES
+from basket_solver import RULES, witness
 
 
 def settings():
@@ -61,6 +61,14 @@ def checked_answer(raw, model, choices):
 def run(cfg, data):
     harness, node, pi, agent_dir, model = cfg
     _, choices = payload(data, model)
+    visible_cases = [witness(data["reproduction"]), *map(witness, data["failed"])]
+    # Remove candidates already contradicted by visible observations. This
+    # deliberately does not use the independent verifier's unseen cases.
+    choices = [rule for rule in choices
+               if all(RULES[rule](total, removed) == expected
+                      for total, removed, expected in visible_cases)]
+    if not choices:
+        raise ValueError("no candidates fit the observed cases")
     seat = {"harness": "pi", "model": model}
     with tempfile.TemporaryDirectory(prefix="factory-swarm-") as path:
         base = Path(path)

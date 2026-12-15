@@ -116,6 +116,34 @@ printf '%s\n' 'Reply with the single word Harbor.' |
 
 ### 元の Swarm Harness から実モデルを実行する
 
+Pi はビルドに埋め込まず、Factory から必要なときに子プロセスとして起動します。Node.js 22.19.0 以上と npm を用意した VM では、固定済みの依存を次の一回でインストールできます。別途準備した信頼済み Swarm Harness と専用 Pi 設定を参照し、API キーは生成する設定やリポジトリに書きません。
+
+```sh
+python3 scripts/pi-runtime.py install \
+  --storage "$HOME/.local/share/factory/runtimes" \
+  --harness /opt/swarm-harness/swarm-run.mjs \
+  --agent-dir "$HOME/.config/factory/pi-agent" --model local/basket-local \
+  --out "$HOME/.config/factory/swarm-model.json"
+```
+
+Pi は [MIT](../runtime/pi/LICENSE.Pi)。Factory リポジトリには固定バージョンと lockfile を含め、依存の配布物は npm から取得します。
+
+#### Pi 更新は候補の検証と切り替えを分ける
+
+`scripts/pi-runtime.py prepare-update` は、npm の最新安定版、または運用者が指定した版を確認し、現行より新しい場合だけ別ディレクトリへインストールし、バージョンと **元の Harness を通した実モデルの疎通** を検証します。モデルを1回呼ぶため、接続先の利用料が発生する場合があります。成功した候補にのみ `review.json`（バージョン・lockfile ハッシュ・疎通結果）と更新済み manifest/lockfile が残ります。
+
+```sh
+python3 scripts/pi-runtime.py prepare-update --version "$CANDIDATE_PI_VERSION" \
+  --storage "$HOME/.local/share/factory/runtimes" \
+  --harness /opt/swarm-harness/swarm-run.mjs \
+  --agent-dir "$HOME/.config/factory/pi-agent" --model local/basket-local \
+  --factory ./target/debug/factory
+```
+
+候補は自動で有効にしません。採用する場合は manifest/lockfile をレビューして取り込み、別名で新しい設定を生成してからサービス起動時の参照先を切り替えます。旧設定と旧版ディレクトリは残るので、戻すときは参照先だけを戻します。更新失敗で既存設定や稼働中プロセスを変更しません。`--version` を省くと npm の最新安定版を確認します。定期実行、自動マージ、本番への自動反映はまだ行いません。
+
+
+
 Node.js、Pi CLI（検証は 1.10.0）、[元の Swarm Harness](https://github.com/coco4atJP/swarm-harness/tree/578b19a12fbc869d18dfcaff3e6c04dc10add575) の信頼済みコピーを VM に用意します。Pi のモデル設定と認証は専用ディレクトリに分け、他用途の認証・プラグイン・コンテキストを共有しないでください。事前に [Pi のモデル設定手順](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) で対象モデルを設定します。
 
 Pi 1.10.0 は入力とは別に 4,096 トークンの余裕を見込むため、4,096 のコンテキスト設定では出力が1トークンに切り詰められます。ローカルの検証では、対応モデルと llama-server の両方を 8,192 トークンに設定（`--ctx-size 8192 --parallel 1`）し、Pi 側も `"contextWindow": 8192, "maxTokens": 128` と指定しました。
