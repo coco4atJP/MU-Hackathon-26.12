@@ -1,78 +1,10 @@
 #!/usr/bin/python3
 """Tool-free OpenAI-compatible inference for explicit prompts and fixed basket proposals."""
-import ipaddress
 import json
-import os
-from pathlib import Path
-import stat
 import sys
-from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from basket_solver import RULES, witness
-
-
-def read_bounded(stream, ceiling):
-    value = stream.read(ceiling + 1)
-    if len(value) > ceiling:
-        raise ValueError("input exceeds bound")
-    return value
-
-
-def object_unique(pairs):
-    obj = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError("duplicate key")
-        obj[key] = value
-    return obj
-
-
-def decode(data):
-    return json.loads(data, object_pairs_hook=object_unique)
-
-
-class NoRedirects(HTTPRedirectHandler):
-    def redirect_request(self, *_args, **_kwargs):
-        raise ValueError("unexpected redirect")
-
-
-def config():
-    path = Path(os.environ["FACTORY_MODEL_CONFIG"])
-    with path.open("rb") as f:
-        obj = decode(read_bounded(f, 8192))
-    if not isinstance(obj, dict) or not {"url", "model"} <= set(obj) <= {"url", "model", "key_file"}:
-        raise ValueError("invalid configuration keys")
-    url, model = obj["url"], obj["model"]
-    if (not isinstance(url, str) or len(url) > 2048
-            or any(ord(c) <= 32 or ord(c) >= 127 for c in url)
-            or not isinstance(model, str) or not 0 < len(model) <= 256
-            or any(ord(c) < 32 for c in model)):
-        raise ValueError("invalid endpoint or model")
-    parsed = urlsplit(url)
-    if (not parsed.hostname or parsed.username is not None or parsed.password is not None
-            or parsed.query or parsed.fragment or not parsed.path.endswith("/chat/completions")
-            or parsed.port == 0):
-        raise ValueError("invalid endpoint")
-    if parsed.scheme == "http":
-        if not ipaddress.ip_address(parsed.hostname).is_loopback:
-            raise ValueError("cleartext is only allowed on loopback")
-    elif parsed.scheme != "https":
-        raise ValueError("unsupported endpoint scheme")
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if "key_file" in obj:
-        key_path = Path(obj["key_file"])
-        if not key_path.is_absolute():
-            key_path = path.parent / key_path
-        with os.fdopen(os.open(key_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as f:
-            mode = os.fstat(f.fileno()).st_mode
-            if not stat.S_ISREG(mode) or mode & 0o077:
-                raise ValueError("credential must be a private regular file")
-            key = read_bounded(f, 4096).strip().decode("ascii")
-        if not key or any(ord(c) < 33 or ord(c) > 126 for c in key):
-            raise ValueError("invalid credential")
-        headers["Authorization"] = "Bearer " + key
-    return url, headers, model
+from model_http import config, decode, fetch_completion, plain_completion, read_bounded
 
 
 def payload(data, model):
@@ -113,13 +45,7 @@ def payload(data, model):
     }, choices
 
 
-def result(raw, choices):
-    (choice,) = decode(raw)["choices"]
-    message = choice["message"]
-    if (choice.get("finish_reason") != "stop" or message.get("tool_calls")
-            or message.get("function_call") or message.get("refusal")):
-        raise ValueError("completion was not a plain text proposal")
-    plain = message["content"]
+def result(plain, choices):
     if choices is None:
         if not isinstance(plain, str) or not plain.strip() or len(plain.encode()) > 512:
             raise ValueError("invalid model text")
@@ -137,13 +63,11 @@ def main():
         return 20
     try:
         req, choices = payload(decode(read_bounded(sys.stdin.buffer, 4096)), model)
-        request = Request(url, json.dumps(req).encode(), headers=headers)
-        with build_opener(ProxyHandler({}), NoRedirects()).open(request, timeout=110) as response:
-            raw = read_bounded(response, 32768)
+        raw = fetch_completion(url, headers, req, timeout=110)
     except (ValueError, OSError, KeyError, TypeError):
         return 21
     try:
-        print(json.dumps({"source": "model", **result(raw, choices)}, separators=(",", ":")))
+        print(json.dumps({"source": "model", **result(plain_completion(raw), choices)}, separators=(",", ":")))
     except (ValueError, KeyError, TypeError):
         return 22
     return 0
