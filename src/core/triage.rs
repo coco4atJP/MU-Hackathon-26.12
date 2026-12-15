@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 pub(super) enum Kind {
     Product,
     Friction,
+    AgentTester,
 }
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
@@ -23,7 +24,7 @@ impl GroupKey {
     pub fn decision(&self, model: &dyn DecisionModel, count: usize) -> Option<Decision> {
         match self.kind {
             Kind::Product => Some(model.classify(&self.area, &self.code, count)),
-            Kind::Friction => None,
+            Kind::Friction | Kind::AgentTester => None,
         }
     }
 }
@@ -56,10 +57,10 @@ pub(super) fn analyze(c: &Connection, policy: Policy) -> Result<Analysis> {
         let source: String = row.get(1)?;
         let area: String = row.get(2)?;
         let code: String = row.get(3)?;
-        let kind = if source == "interaction" {
-            Kind::Friction
-        } else {
-            Kind::Product
+        let kind = match source.as_str() {
+            "interaction" => Kind::Friction,
+            "agent-tester" => Kind::AgentTester,
+            _ => Kind::Product,
         };
         if policy == Policy::Exact
             && kind == Kind::Product
@@ -101,8 +102,9 @@ pub fn report_with_model(c: &Connection, model: &dyn DecisionModel) -> Result<Va
     let Analysis { groups, proposals } = analyze(c, policy)?;
     let mut products = Vec::new();
     let mut signals = Vec::new();
+    let mut testers = Vec::new();
     for (key, evidence) in groups {
-        if !evidence.recurring() {
+        if !evidence.recurring() && key.kind != Kind::AgentTester {
             continue;
         }
         let count = evidence.ids.len();
@@ -113,6 +115,8 @@ pub fn report_with_model(c: &Connection, model: &dyn DecisionModel) -> Result<Va
             record["queue"] = json!(decision.queue());
             record["decision"] = json!(decision);
             products.push(record);
+        } else if key.kind == Kind::AgentTester {
+            testers.push(record);
         } else {
             signals.push(record);
         }
@@ -121,6 +125,7 @@ pub fn report_with_model(c: &Connection, model: &dyn DecisionModel) -> Result<Va
         "policy": policy.id(),
         "product_candidates": products,
         "interaction_signals": signals,
+        "agent_tester_findings": testers,
         "factory_proposals": proposals,
         "decisions": history(c)?
     }))
