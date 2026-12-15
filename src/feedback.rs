@@ -233,3 +233,53 @@ pub fn observe_tester(c: &mut Connection, m: &Manifest, f: Feedback) -> Result<V
     )?;
     Ok(json!({"accepted": true, "duplicate": !added, "issue_id": issue_id}))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentTesterFinding {
+    pub id: String,
+    pub scenario: AgentTesterScenario,
+    pub outcome: AgentTesterOutcome,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentTesterScenario {
+    SaveAndReopen,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentTesterOutcome {
+    DraftLost,
+}
+
+/// Dedicated local operator intake. Browser feedback cannot claim agent provenance.
+pub fn observe_agent_tester(c: &mut Connection, f: AgentTesterFinding) -> Result<Value> {
+    validate_id(&f.id)?;
+    let (area, code) = match (f.scenario, f.outcome) {
+        (AgentTesterScenario::SaveAndReopen, AgentTesterOutcome::DraftLost) => {
+            ("editor", "draft-lost")
+        }
+    };
+    let id = format!("agent-tester-{}", f.id);
+    let t = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    bind_product(&t, "example-editor")?;
+    let added = put(
+        &t,
+        &Event {
+            event_id: id.clone(),
+            source: "agent-tester".into(),
+            area: area.into(),
+            code: code.into(),
+        },
+    )?;
+    t.commit()?;
+    crate::core::sync(c)?;
+    let issue_id: String = c.query_row(
+        "SELECT f.id FROM factory_issues f, json_each(f.evidence_ids) e WHERE e.value=? AND f.kind='agent-tester' AND f.state='investigate'",
+        [&id],
+        |row| row.get(0),
+    )?;
+    Ok(json!({"accepted": true, "duplicate": !added, "issue_id": issue_id}))
+}

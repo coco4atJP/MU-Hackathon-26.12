@@ -110,6 +110,8 @@ enum Action {
         #[arg(long)]
         manifest: PathBuf,
     },
+    /// Record one independently observed virtual editor QA finding (local fixture only).
+    ObserveAgentTester,
     ObserveRuntime {
         #[arg(long)]
         manifest: PathBuf,
@@ -324,6 +326,10 @@ fn run(cli: Cli) -> Result<Option<Value>> {
             let manifest = feedback::load(&manifest)?;
             let input = core::read_json(io::stdin().lock(), 1024)?;
             feedback::observe(&mut open()?, &manifest, input)?
+        }
+        Action::ObserveAgentTester => {
+            let input = core::read_json(io::stdin().lock(), 1024)?;
+            feedback::observe_agent_tester(&mut open()?, input)?
         }
         Action::ObserveTester { manifest } => {
             let manifest = feedback::load(&manifest)?;

@@ -32,12 +32,13 @@ pub fn sync(c: &mut Connection) -> Result<usize> {
     let mut changed = 0;
     for (key, evidence) in analyze(&t, policy)?.groups {
         // Unlike the recurrence report, an explicit report warrants immediate triage.
-        if !evidence.human && !evidence.recurring() {
+        if !evidence.human && !evidence.recurring() && key.kind != Kind::AgentTester {
             continue;
         }
         let kind = match key.kind {
             Kind::Friction => "friction",
             Kind::Product => "product",
+            Kind::AgentTester => "agent-tester",
         };
         let state = key
             .decision(&Baseline, evidence.ids.len())
