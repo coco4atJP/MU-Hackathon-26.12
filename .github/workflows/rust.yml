@@ -40,6 +40,8 @@ jobs:
         run: node --test tests/*.test.mjs
       - name: Verify unattended staging and restart
         run: bash tests/pilot-service-smoke.sh "$PWD/target/debug/factory"
+      - name: Verify model endpoint contract and pilot staging
+        run: python3 tests/model-pilot-smoke.py "$PWD/target/debug/factory"
       - name: Verify production release command against offline fixtures
         run: python3 tests/release-workflow-smoke.py
       - name: Verify existing product integration

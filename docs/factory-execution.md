@@ -70,6 +70,40 @@ cargo run --locked -- --db model-pilot.sqlite3 pilot-run --worker workers/basket
 
 [公式Qwen GGUF](https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF) と [llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) を使い、CPUで提案 → 独立検証の不合格 → 同じ作業票で再提案 → ローカルマージを確認済み。再現担当は算術の確定処理、LLMは候補ルールの提案だけを行います。モデルの出力は自由なコードではなく、サンプルの候補ルール名に限定しています。SQLiteのロックで同じDBの同時処理を止め、中断した試行を「テスト失敗」と混同せずに再開します。
 
+## モデルを切り替えて接続する
+
+提案担当のモデルは、ローカルの llama.cpp や OpenAI 互換のチャット補完エンドポイントに接続できます。Rust コントローラーと、Python 3 標準ライブラリだけの `workers/basket_chat_model.py` を使います。以前の固定ポート用 Worker もそのまま使えます。
+
+VM 上で、運用者専用のディレクトリに次の `model.json` を作ります。URL はモデル名を含まない、実際のチャット補完エンドポイントです。
+
+```json
+{
+  "url": "http://127.0.0.1:18091/v1/chat/completions",
+  "model": "basket-local"
+}
+```
+
+ローカル例は [llama-server](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) を `llama-server -m /path/to/model.gguf --host 127.0.0.1 --port 18091 --alias basket-local` で起動します。外部プロバイダーは HTTPS を使い、必要なら `"key_file": "api-key"` を設定します。キーは設定ファイルと同じディレクトリの別ファイル（`chmod 600 api-key`）に１行で保存します。キーをコマンド引数、リポジトリ、ログに入れないでください。外部への推論リクエストは提供元の利用料・利用条件の対象です。プロキシとリダイレクトは使いません。
+
+```sh
+cargo build --locked
+factory=./target/debug/factory
+config=/absolute/path/to/model.json
+
+# 実際にモデルを1回呼ぶ。DB・配布先は変更しない。
+"$factory" model-check --worker workers/basket_chat_model.py --model-config "$config"
+
+# 新しいDBで、モデルによる提案を既存の独立テストに流す。
+"$factory" --db model-pilot.sqlite3 pilot-report
+"$factory" --db model-pilot.sqlite3 pilot-serve \
+  --reproducer workers/basket_solver.py --proposer workers/basket_chat_model.py \
+  --model-config "$config" --staging-dir model-pilot-staging --window-seconds 5
+```
+
+接続チェックの成功は `model-connected` と表示します。通信・認証・不正な出力のエラーは失敗として停止し、固定ソルバーで成功したことにはしません。修正後は同じ DB・配布先・間隔で再実行できますが、試行上限に達した作業票は復活しません。送るのはサンプルの数値、候補名、独立テストの失敗例のみです。録画、実ユーザー報告、実製品のコードは送りません。モデルは候補名だけ返し、実行・監査・マージ・配布の権限を持ちません。モデルの応答形式は JSON の候補1件、ツール呼び出しなしです。
+
+同梱の systemd サービスはネットワークなしのソルバー運用のままです。モデル接続を試す場合は上記の明示起動を使ってください。サンプルの成功は実製品へのコード修正や本番リリースを意味しません。
+
 ## 自動で拾って、検証環境まで出す
 
 専用DBを使い、まずターミナルを2つ開きます。Linux、Git、Python 3 が必要です。

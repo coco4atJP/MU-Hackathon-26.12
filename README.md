@@ -86,3 +86,5 @@ python3 tests/release-workflow-smoke.py
 `cargo run --locked -- swarm-demo` で、報告を起点に差し戻しと修正を経て一時Gitリポジトリへマージする縦切りを確認できます。[実行・監査・リリース](docs/factory-execution.md)
 
 `pilot-serve` は固定サンプルを自動で拾い、検証・ローカルマージ・時間枠ごとのステージングまで実行します。GitHub Actions では、**Build Factory release candidate** と所有者専用の **Publish tested Factory release** を分け、 Factory 自体の検証済みバイナリを GitHub Releases に配布する別経路です。[ローカル実行と公開の手順](docs/factory-execution.md)
+
+実モデルの接続、疎通確認、サンプルの検証配布は [モデルを切り替えて接続する](docs/factory-execution.md#モデルを切り替えて接続する) を参照してください。

@@ -3,7 +3,7 @@
 use super::{
     Event, db,
     governance::{Audit, Change, Grade, Policy},
-    pilot_worker::{Candidate, Reproduction, Request, Rule, Witness, Worker},
+    pilot_worker::{Reproduction, Request, Rule, Witness, Worker},
     put,
     sample_git::SampleGit,
     sha, sync, work_orders as wo,
@@ -58,7 +58,19 @@ pub fn report(path: &Path) -> Result<Value> {
 }
 
 pub fn run(path: &Path, program: &Path) -> Result<Value> {
-    run_with_workers(path, program, program)
+    run_with_workers(path, program, (program, None))
+}
+
+/// Check the same proposal path with synthetic data and no database or staging writes.
+pub fn model_check(program: &Path, config: &Path) -> Result<Value> {
+    let worker = Worker::new(program)?.with_model_config(Some(config))?;
+    let rule = worker.propose(&Request::Proposer {
+        reproduction: REPORT,
+        failed: &[],
+        attempted: &[Rule::ShowOriginal, Rule::SubtractOne, Rule::SubtractTwo],
+    })?;
+    ensure!(rule == Rule::SubtractRemoved, "invalid model probe choice");
+    Ok(json!({"state":"model-connected","probe":"synthetic-basket"}))
 }
 
 pub(super) fn queued(path: &Path) -> Result<bool> {
@@ -74,7 +86,7 @@ pub(super) fn queued(path: &Path) -> Result<bool> {
 pub(super) fn run_with_workers(
     path: &Path,
     reproduction_program: &Path,
-    proposal_program: &Path,
+    proposal: (&Path, Option<&Path>),
 ) -> Result<Value> {
     let mut c = db(path)?;
     let canonical = path.canonicalize().context("resolve pilot database")?;
@@ -222,7 +234,7 @@ pub(super) fn run_with_workers(
         .collect();
     let mut results = Vec::new();
     let reproducer = Worker::new(reproduction_program)?;
-    let proposer = Worker::new(proposal_program)?;
+    let proposer = Worker::new(proposal.0)?.with_model_config(proposal.1)?;
     loop {
         let n = wo::start(&mut c, &id)?;
         let result = (|| -> Result<(String, String, Rule, Option<Witness>)> {
@@ -240,12 +252,11 @@ pub(super) fn run_with_workers(
                 "backend",
                 "confirmed sample mismatch",
             )?;
-            let candidate: Candidate = proposer.call(&Request::Proposer {
+            let rule = proposer.propose(&Request::Proposer {
                 reproduction: REPORT,
                 failed: &failed,
                 attempted: &attempted,
             })?;
-            let rule = candidate.rule;
             ensure!(
                 !attempted.contains(&rule),
                 "worker repeated a tested candidate"
