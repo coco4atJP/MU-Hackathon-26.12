@@ -8,6 +8,12 @@ struct Lan {
     network: u32,
     mask: u32,
 }
+/// Tailscale assigns addresses from the shared 100.64.0.0/10 range.
+fn tailscale_ip(ip: Ipv4Addr) -> bool {
+    (u32::from(Ipv4Addr::new(100, 64, 0, 0))..=u32::from(Ipv4Addr::new(100, 127, 255, 255)))
+        .contains(&u32::from(ip))
+}
+
 impl Lan {
     fn parse(ip: Ipv4Addr, cidr: &str) -> Result<Self> {
         let (network, prefix) = cidr
@@ -15,9 +21,11 @@ impl Lan {
             .ok_or_else(|| anyhow!("expected IPv4 CIDR"))?;
         let network: Ipv4Addr = network.parse()?;
         let prefix: u32 = prefix.parse()?;
+        let rfc1918 = ip.is_private() && network.is_private() && (16..=32).contains(&prefix);
+        let tailscale = tailscale_ip(ip) && tailscale_ip(network) && (10..=32).contains(&prefix);
         ensure!(
-            ip.is_private() && network.is_private() && (16..=32).contains(&prefix),
-            "LAN requires RFC1918 IPv4 and a /16–/32 allowlist"
+            rfc1918 || tailscale,
+            "LAN requires RFC1918 IPv4 and a /16–/32 allowlist, or Tailscale 100.64.0.0/10 and a /10–/32 allowlist"
         );
         let mask = u32::MAX << (32 - prefix);
         let network = u32::from(network);
@@ -239,6 +247,28 @@ mod tests {
             assert!(Lan::parse(ip, cidr).is_err());
         }
         assert!(Lan::parse(Ipv4Addr::UNSPECIFIED, "192.168.1.0/24").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lan_scope_accepts_tailscale_cgnat_but_not_the_public_internet() -> Result<()> {
+        let ip: Ipv4Addr = "100.121.153.76".parse()?;
+        let scope = Lan::parse(ip, "100.64.0.0/10")?;
+        assert!(scope.allows("100.100.1.1".parse()?));
+        for peer in ["192.168.1.10", "127.0.0.1", "8.8.8.8", "100.128.0.1"] {
+            assert!(!scope.allows(peer.parse()?));
+        }
+        for cidr in [
+            "0.0.0.0/0",
+            "100.64.0.0/9",
+            "100.64.0.0/8",
+            "100.121.153.76/10",
+            "100.128.0.0/10",
+        ] {
+            assert!(Lan::parse(ip, cidr).is_err());
+        }
+        assert!(Lan::parse("192.168.1.10".parse()?, "100.64.0.0/10").is_err());
+        assert!(Lan::parse(ip, "192.168.1.0/24").is_err());
         Ok(())
     }
 

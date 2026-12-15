@@ -54,6 +54,13 @@ sudo systemctl enable --now factory-dashboard-lan.service
 
 別のLAN端末で `http://192.168.1.40:8787/` を開きます。LAN画面と `/api/status` は集計のみ。報告の内容、証拠ID、窓口名、ボードの詳細は返しません。RSIの合成リプレイは起動時に独立した一時DBで実行され、実運用を変更しません。LAN版自体には利用者認証・TLSがないため、共有Wi-Fi等では使わずSSHの方式を使ってください。集計ビューだけ止めるには `sudo systemctl disable --now factory-dashboard-lan.service`。詳細画面とFactoryは従来通り動きます。
 
+Tailscale経由で閲覧する場合は、Tailscaleアドレス（`100.64.0.0/10`）と同じ範囲のCIDRを指定します。Tailscaleの認証が境界になるので、閲覧できる端末はテイルネットのメンバーに限られます。
+
+```sh
+FACTORY_LAN_IP=100.121.153.76
+FACTORY_LAN_CIDR=100.64.0.0/10
+```
+
 観測だけ止める場合は `sudo systemctl stop factory-dashboard.service`。Factory を止める場合は `sudo systemctl stop factory.service`（VM再起動後も無効にするなら `disable --now`）。この停止は別途起動された Harness 実行には伝播しない。DBのバックアップは稼働中に単純コピーせず、SQLiteのオンラインバックアップを使うかFactoryを止めて行う。生ログの保存期間とVMのディスク上限は運用側で決める。
 
 ## フィードバックの入口
