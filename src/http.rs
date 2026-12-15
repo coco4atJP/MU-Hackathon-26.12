@@ -20,7 +20,9 @@ fn reply(request: Request, status: u16, kind: &str, body: String) {
     reply_with_policy(request, status, kind, body, CSP);
 }
 fn reply_with_policy(request: Request, status: u16, kind: &str, body: String, policy: &str) {
-    let mut response = Response::from_string(body).with_status_code(status);
+    let mut response = Response::from_string(body)
+        .with_status_code(status)
+        .with_chunked_threshold(usize::MAX);
     for (name, value) in [
         ("Content-Type", format!("{kind}; charset=utf-8")),
         ("Cache-Control", "no-store".into()),
@@ -168,10 +170,27 @@ fn snapshot_for(path: &Path, after: &str, lan: bool) -> Result<Value> {
         "work_orders":{},"release_candidates":{}});
     if !lan {
         s.as_object_mut().unwrap().extend(
-            json!({"feedback_ports":{},"events":[],"issue_items":[],"next":null})
-                .as_object()
-                .unwrap()
-                .clone(),
+            json!({
+                "feedback_ports": {},
+                "events": [],
+                "issue_items": [],
+                "next": null,
+                "approval": {
+                    "policy": null,
+                    "candidate": core::NEXT,
+                    "can_promote": false,
+                    "can_rollback": false,
+                    "proposal_areas": [],
+                    "eval_cases": 0,
+                    "eval_fixed": 0,
+                    "eval_regressions": 0,
+                    "decisions": [],
+                    "pending_releases": []
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
         );
     }
     if !path.exists() {
@@ -254,10 +273,72 @@ fn snapshot_for(path: &Path, after: &str, lan: bool) -> Result<Value> {
         None
     };
     let events = board::read(&t, None, 0, 25, true)?;
+    let report = core::report(&t)?;
+    let eval = core::evaluate(&t)?;
+    let active_policy = s["policy"].as_str().unwrap_or(core::BASE).to_owned();
+    let proposal_areas: Vec<String> = report["factory_proposals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["area"].as_str().map(str::to_owned))
+        .collect();
+    let eval_cases = eval["cases"].as_u64().unwrap_or(0);
+    let eval_fixed = eval["fixed"].as_array().map_or(0, Vec::len);
+    let eval_regressions = eval["regressions"].as_array().map_or(0, Vec::len);
+    let eligible = eval["eligible"].as_bool().unwrap_or(false);
+    let can_promote = active_policy == core::BASE && !proposal_areas.is_empty() && eligible;
+    let can_rollback = active_policy != core::BASE;
+    let decisions: Vec<Value> = {
+        let mut q =
+            t.prepare("SELECT at,action,previous,next FROM decisions ORDER BY id DESC LIMIT 6")?;
+        q.query_map([], |r| {
+            Ok(json!({
+                "at": r.get::<_, String>(0)?,
+                "action": r.get::<_, String>(1)?,
+                "previous": r.get::<_, String>(2)?,
+                "next": r.get::<_, String>(3)?
+            }))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    let has_releases: bool = t.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='release_candidates')",
+        [],
+        |r| r.get(0),
+    )?;
+    let pending_releases: Vec<Value> = if has_releases {
+        let mut q = t.prepare(
+            "SELECT id,product,cutoff,state FROM release_candidates \
+             WHERE state='pending' ORDER BY cutoff DESC LIMIT 12",
+        )?;
+        q.query_map([], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "product": r.get::<_, String>(1)?,
+                "cutoff": r.get::<_, i64>(2)?,
+                "state": r.get::<_, String>(3)?
+            }))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    } else {
+        Vec::new()
+    };
     s["feedback_ports"] = json!(port_counts);
     s["events"] = json!(events);
     s["issue_items"] = json!(items);
     s["next"] = json!(next);
+    s["approval"] = json!({
+        "policy": active_policy,
+        "candidate": core::NEXT,
+        "can_promote": can_promote,
+        "can_rollback": can_rollback,
+        "proposal_areas": proposal_areas,
+        "eval_cases": eval_cases,
+        "eval_fixed": eval_fixed,
+        "eval_regressions": eval_regressions,
+        "decisions": decisions,
+        "pending_releases": pending_releases
+    });
     Ok(s)
 }
 mod dashboard;
