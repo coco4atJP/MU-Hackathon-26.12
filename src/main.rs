@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -38,12 +38,29 @@ enum Action {
         #[arg(long)]
         worker: PathBuf,
     },
+    /// Verify the model connection using only a synthetic proposal (no database writes).
+    ModelCheck {
+        #[arg(long)]
+        worker: PathBuf,
+        #[arg(long)]
+        model_config: PathBuf,
+    },
+    /// Send explicit stdin to an operator-selected model with no tools or DB writes.
+    ModelPrompt {
+        #[arg(long)]
+        worker: PathBuf,
+        #[arg(long)]
+        model_config: PathBuf,
+    },
     /// Pick up a sample report unattended, verify, and publish to local staging only.
     PilotServe {
         #[arg(long)]
         reproducer: PathBuf,
         #[arg(long)]
         proposer: PathBuf,
+        /// Operator-owned model config, passed only to the proposer.
+        #[arg(long)]
+        model_config: Option<PathBuf>,
         #[arg(long)]
         staging_dir: PathBuf,
         #[arg(long, default_value_t = 21600)]
@@ -214,9 +231,22 @@ fn run(cli: Cli) -> Result<Option<Value>> {
         Action::Personas => json!(core::personas::ROSTER),
         Action::PilotReport => core::pilot::report(&cli.db)?,
         Action::PilotRun { worker } => core::pilot::run(&cli.db, &worker)?,
+        Action::ModelCheck {
+            worker,
+            model_config,
+        } => core::pilot::model_check(&worker, &model_config)?,
+        Action::ModelPrompt {
+            worker,
+            model_config,
+        } => {
+            let mut prompt = String::new();
+            io::stdin().take(513).read_to_string(&mut prompt)?;
+            core::pilot::model_prompt(&worker, &model_config, &prompt)?
+        }
         Action::PilotServe {
             reproducer,
             proposer,
+            model_config,
             staging_dir,
             window_seconds,
             poll_seconds,
@@ -226,7 +256,7 @@ fn run(cli: Cli) -> Result<Option<Value>> {
                 &cli.db,
                 &staging_dir,
                 &reproducer,
-                &proposer,
+                (&proposer, model_config.as_deref()),
                 window_seconds,
                 poll_seconds,
                 once,

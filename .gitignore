@@ -7,3 +7,5 @@ Thumbs.db
 
 /factory-rust.sqlite3*
 /local-runs/
+
+/runtime/pi/node_modules/

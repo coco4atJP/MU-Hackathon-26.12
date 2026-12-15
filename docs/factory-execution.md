@@ -70,6 +70,108 @@ cargo run --locked -- --db model-pilot.sqlite3 pilot-run --worker workers/basket
 
 [公式Qwen GGUF](https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF) と [llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) を使い、CPUで提案 → 独立検証の不合格 → 同じ作業票で再提案 → ローカルマージを確認済み。再現担当は算術の確定処理、LLMは候補ルールの提案だけを行います。モデルの出力は自由なコードではなく、サンプルの候補ルール名に限定しています。SQLiteのロックで同じDBの同時処理を止め、中断した試行を「テスト失敗」と混同せずに再開します。
 
+## モデルを切り替えて接続する
+
+提案担当のモデルは、ローカルの llama.cpp や OpenAI 互換のチャット補完エンドポイントに接続できます。Rust コントローラーと、Python 3 標準ライブラリだけの `workers/basket_chat_model.py` を使います。以前の固定ポート用 Worker もそのまま使えます。
+
+VM 上で、運用者専用のディレクトリに次の `model.json` を作ります。URL はモデル名を含まない、実際のチャット補完エンドポイントです。
+
+```json
+{
+  "url": "http://127.0.0.1:18091/v1/chat/completions",
+  "model": "basket-local"
+}
+```
+
+ローカル例は [llama-server](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) を `llama-server -m /path/to/model.gguf --host 127.0.0.1 --port 18091 --alias basket-local` で起動します。外部プロバイダーは HTTPS を使い、必要なら `"key_file": "api-key"` を設定します。キーは設定ファイルと同じディレクトリの別ファイル（`chmod 600 api-key`）に１行で保存します。キーをコマンド引数、リポジトリ、ログに入れないでください。外部への推論リクエストは提供元の利用料・利用条件の対象です。プロキシとリダイレクトは使いません。
+
+```sh
+cargo build --locked
+factory=./target/debug/factory
+config=/absolute/path/to/model.json
+
+# 実際にモデルを1回呼ぶ。DB・配布先は変更しない。
+"$factory" model-check --worker workers/basket_chat_model.py --model-config "$config"
+
+# 新しいDBで、モデルによる提案を既存の独立テストに流す。
+"$factory" --db model-pilot.sqlite3 pilot-report
+"$factory" --db model-pilot.sqlite3 pilot-serve \
+  --reproducer workers/basket_solver.py --proposer workers/basket_chat_model.py \
+  --model-config "$config" --staging-dir model-pilot-staging --window-seconds 5
+```
+
+接続チェックの成功は `model-connected` と表示します。通信・認証・不正な出力のエラーは失敗として停止し、固定ソルバーで成功したことにはしません。修正後は同じ DB・配布先・間隔で再実行できますが、試行上限に達した作業票は復活しません。送るのはサンプルの数値、候補名、独立テストの失敗例のみです。録画、実ユーザー報告、実製品のコードは送りません。モデルは候補名だけ返し、実行・監査・マージ・配布の権限を持ちません。モデルの応答形式は JSON の候補1件、ツール呼び出しなしです。
+
+同梱の systemd サービスはネットワークなしのソルバー運用のままです。モデル接続を試す場合は上記の明示起動を使ってください。サンプルの成功は実製品へのコード修正や本番リリースを意味しません。
+
+
+### API の応答だけを見る
+
+同じ API 設定で短い合成プロンプトを送れます。512 UTF-8 バイトまで。DB や製品ファイルを読み込まず、ツールも実行しません。送信されるのは標準入力なので、外部 API へ送る場合は秘密や利用者データを入れないでください。
+
+```sh
+printf '%s\n' 'Reply with the single word Harbor.' |
+  "$factory" model-prompt --worker workers/basket_chat_model.py --model-config "$config"
+```
+
+### 元の Swarm Harness から実モデルを実行する
+
+Pi はビルドに埋め込まず、Factory から必要なときに子プロセスとして起動します。Node.js 22.19.0 以上と npm を用意した VM では、固定済みの依存を次の一回でインストールできます。別途準備した信頼済み Swarm Harness と専用 Pi 設定を参照し、API キーは生成する設定やリポジトリに書きません。
+
+```sh
+python3 scripts/pi-runtime.py install \
+  --storage "$HOME/.local/share/factory/runtimes" \
+  --harness /opt/swarm-harness/swarm-run.mjs \
+  --agent-dir "$HOME/.config/factory/pi-agent" --model local/basket-local \
+  --out "$HOME/.config/factory/swarm-model.json"
+```
+
+Pi は [MIT](../runtime/pi/LICENSE.Pi)。Factory リポジトリには固定バージョンと lockfile を含め、依存の配布物は npm から取得します。
+
+#### Pi 更新は候補の検証と切り替えを分ける
+
+`scripts/pi-runtime.py prepare-update` は、npm の最新安定版、または運用者が指定した版を確認し、現行より新しい場合だけ別ディレクトリへインストールし、バージョンと **元の Harness を通した実モデルの疎通** を検証します。モデルを1回呼ぶため、接続先の利用料が発生する場合があります。成功した候補にのみ `review.json`（バージョン・lockfile ハッシュ・疎通結果）と更新済み manifest/lockfile が残ります。
+
+```sh
+python3 scripts/pi-runtime.py prepare-update --version "$CANDIDATE_PI_VERSION" \
+  --storage "$HOME/.local/share/factory/runtimes" \
+  --harness /opt/swarm-harness/swarm-run.mjs \
+  --agent-dir "$HOME/.config/factory/pi-agent" --model local/basket-local \
+  --factory ./target/debug/factory
+```
+
+候補は自動で有効にしません。採用する場合は manifest/lockfile をレビューして取り込み、別名で新しい設定を生成してからサービス起動時の参照先を切り替えます。旧設定と旧版ディレクトリは残るので、戻すときは参照先だけを戻します。更新失敗で既存設定や稼働中プロセスを変更しません。`--version` を省くと npm の最新安定版を確認します。定期実行、自動マージ、本番への自動反映はまだ行いません。
+
+
+
+Node.js、Pi CLI（検証は 1.10.0）、[元の Swarm Harness](https://github.com/coco4atJP/swarm-harness/tree/578b19a12fbc869d18dfcaff3e6c04dc10add575) の信頼済みコピーを VM に用意します。Pi のモデル設定と認証は専用ディレクトリに分け、他用途の認証・プラグイン・コンテキストを共有しないでください。事前に [Pi のモデル設定手順](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) で対象モデルを設定します。
+
+Pi 1.10.0 は入力とは別に 4,096 トークンの余裕を見込むため、4,096 のコンテキスト設定では出力が1トークンに切り詰められます。ローカルの検証では、対応モデルと llama-server の両方を 8,192 トークンに設定（`--ctx-size 8192 --parallel 1`）し、Pi 側も `"contextWindow": 8192, "maxTokens": 128` と指定しました。
+
+`swarm-model.json` の例：
+
+```json
+{
+  "harness": "/opt/swarm-harness/swarm-run.mjs",
+  "node": "/usr/local/bin/node",
+  "pi": "/usr/local/bin/pi",
+  "pi_agent_dir": "/var/lib/software-factory/pi-agent",
+  "model": "local/basket-local"
+}
+```
+
+```sh
+swarm_config=/absolute/path/to/swarm-model.json
+"$factory" model-check --worker workers/basket_swarm_model.py --model-config "$swarm_config"
+
+"$factory" --db swarm-model-pilot.sqlite3 pilot-report
+"$factory" --db swarm-model-pilot.sqlite3 pilot-serve \
+  --reproducer workers/basket_solver.py --proposer workers/basket_swarm_model.py \
+  --model-config "$swarm_config" --staging-dir swarm-model-staging --window-seconds 5
+```
+
+この経路はドライランではありません。元の Harness が一時作業領域でツール・拡張・MCPを無効にして読み取り専用の Pi の提案担当を1席起動し、応答と生成トークン数を返します。成功ステータスだけ、空の応答、未許可の候補では通りません。接続失敗と不正な応答は既存の失敗処理へ入り、代替ソルバーへの自動切り替えや本番公開はしません。Harness 側のコミット・マージは使わず、Factory が候補の独立検証とローカルの検証用成果物を管理します。試すのは固定サンプルのみで、複数席の自律運用、実製品、専用の OS サンドボックスまでを意味しません。元の Harness 自体と Pi 設定は信頼済みのものを使ってください。
+
 ## 自動で拾って、検証環境まで出す
 
 専用DBを使い、まずターミナルを2つ開きます。Linux、Git、Python 3 が必要です。
