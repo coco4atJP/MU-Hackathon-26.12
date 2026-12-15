@@ -83,5 +83,4 @@ def plain_completion(raw):
     if (choice.get("finish_reason") != "stop" or message.get("tool_calls")
             or message.get("function_call") or message.get("refusal")):
         raise ValueError("completion was not a plain text proposal")
-    plain = message["content"]
     return message["content"]

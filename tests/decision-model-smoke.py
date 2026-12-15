@@ -11,7 +11,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 FACTORY = Path(sys.argv[1]).resolve()
-WORKER = ROOT / "workers" / "issue_decision_model.py"
+WORKER = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else ROOT / "workers" / "issue_decision_model.py"
 CALLS = []
 MODE = "normal"
 
