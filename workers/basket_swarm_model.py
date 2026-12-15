@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 from basket_chat_model import decode, payload, read_bounded
+from basket_solver import RULES
 
 
 def settings():
@@ -47,8 +48,11 @@ def checked_answer(raw, model, choices):
     count = lane["usage"]["output_tokens"]
     if type(count) is not int or count <= 0:
         raise ValueError("missing model generation evidence")
-    matches = re.findall(r"^SUMMARY:[ \t]*([a-z-]+)[ \t]*\r?$", lane["report"], re.MULTILINE)
-    (rule,) = matches
+    # A seat may wrap the rule in a sentence. Accept only one unambiguous
+    # known identifier from the single summary; never execute the prose.
+    (summary,) = re.findall(r"^SUMMARY:[ \t]*([^\r\n]+)", lane["report"], re.MULTILINE)
+    names = "|".join(map(re.escape, (*RULES, "show-original")))
+    (rule,) = re.findall(rf"(?<![a-z0-9-])(?:{names})(?![a-z0-9-])", summary)
     if rule not in choices:
         raise ValueError("invalid rule")
     return {"source": "model", "rule": rule}

@@ -38,10 +38,11 @@ const seat = s.team.workers[0];
 if (seat.model === 'exit') process.exit(4);
 const lane = {
   lane: 'basket-proposal', seat, branch: null, status: 'success', error: null, files: [],
-  report: 'STATUS: success\nSUMMARY: subtract-removed\nFILES: none\nTESTS: none\nOPEN: none',
+  report: 'STATUS: success\nSUMMARY: Selected the rule "subtract-removed" for the synthetic basket counter.\nFILES: none\nTESTS: none\nOPEN: none',
   usage: {output_tokens: seat.model === 'no-usage' ? 0 : 8},
 };
 if (seat.model === 'lane-error') lane.error = 'provider failure';
+if (seat.model === 'ambiguous') lane.report = 'STATUS: success\nSUMMARY: subtract-two or subtract-removed';
 if (seat.model === 'wrong-rule') lane.report = 'STATUS: success\nSUMMARY: show-original';
 console.log(JSON.stringify({status: 'success', git: false, lane_results: [lane]}));
 """
@@ -74,7 +75,7 @@ with tempfile.TemporaryDirectory() as temp:
         }))
 
     probe = ("model-check", "--worker", worker, "--model-config", model)
-    for bad_id in ("no-usage", "lane-error", "wrong-rule", "exit"):
+    for bad_id in ("no-usage", "lane-error", "wrong-rule", "ambiguous", "exit"):
         config(bad_id)
         cli(*probe, fail="model request failed" if bad_id == "exit" else "invalid proposal")
     config("fixture")

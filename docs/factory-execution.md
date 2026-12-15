@@ -118,6 +118,8 @@ printf '%s\n' 'Reply with the single word Harbor.' |
 
 Node.js、Pi CLI（検証は 1.10.0）、[元の Swarm Harness](https://github.com/coco4atJP/swarm-harness/tree/578b19a12fbc869d18dfcaff3e6c04dc10add575) の信頼済みコピーを VM に用意します。Pi のモデル設定と認証は専用ディレクトリに分け、他用途の認証・プラグイン・コンテキストを共有しないでください。事前に [Pi のモデル設定手順](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) で対象モデルを設定します。
 
+Pi 1.10.0 は入力とは別に 4,096 トークンの余裕を見込むため、4,096 のコンテキスト設定では出力が1トークンに切り詰められます。ローカルの検証では、対応モデルと llama-server の両方を 8,192 トークンに設定（`--ctx-size 8192 --parallel 1`）し、Pi 側も `"contextWindow": 8192, "maxTokens": 128` と指定しました。
+
 `swarm-model.json` の例：
 
 ```json
