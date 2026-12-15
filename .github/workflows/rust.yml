@@ -52,10 +52,3 @@ jobs:
         run: python3 tests/release-workflow-smoke.py
       - name: Verify existing product integration
         run: node tests/observation-smoke.mjs
-      - name: Verify LAN dashboard boundaries
-        if: runner.os == 'Linux'
-        run: |
-          sudo ip address add 192.168.42.20/32 dev lo
-          sudo ip address add 192.168.42.21/32 dev lo
-          sudo ip address add 192.168.43.21/32 dev lo
-          bash tests/lan-smoke.sh

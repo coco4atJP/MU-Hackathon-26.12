@@ -50,7 +50,7 @@ jobs:
           install -m 0755 target/release/factory package/factory
           install -m 0755 workers/basket_solver.py workers/basket_chat_model.py workers/basket_swarm_model.py workers/issue_decision_model.py package/workers/
           install -m 0644 workers/model_http.py package/workers/
-          install -m 0644 deploy/factory{,-dashboard,-dashboard-lan,-pilot}.service package/deploy/
+          install -m 0644 deploy/factory{,-dashboard,-dashboard-proxy,-pilot}.service package/deploy/
           install -m 0644 docs/vm.md docs/factory-execution.md docs/decision-model.md package/docs/
           install -m 0644 fixtures/decision-signals.toml package/fixtures/
           install -m 0755 scripts/pi-runtime.py package/scripts/

@@ -3,37 +3,62 @@ use std::fmt::Write as _;
 
 const STYLE: &str = include_str!("dashboard.css");
 
-#[derive(Clone, Copy)]
-struct Lan {
-    network: u32,
-    mask: u32,
+struct ProxyView<'a> {
+    host: &'a str,
+    users: &'a [String],
+    identity_header: &'static str,
 }
-impl Lan {
-    fn parse(ip: Ipv4Addr, cidr: &str) -> Result<Self> {
-        let (network, prefix) = cidr
-            .split_once('/')
-            .ok_or_else(|| anyhow!("expected IPv4 CIDR"))?;
-        let network: Ipv4Addr = network.parse()?;
-        let prefix: u32 = prefix.parse()?;
+
+impl<'a> ProxyView<'a> {
+    fn new(host: &'a str, users: &'a [String], oidc: bool) -> Result<Self> {
         ensure!(
-            ip.is_private() && network.is_private() && (16..=32).contains(&prefix),
-            "LAN requires RFC1918 IPv4 and a /16–/32 allowlist"
+            host.len() <= 253
+                && host.contains('.')
+                && host.parse::<std::net::IpAddr>().is_err()
+                && host.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }),
+            "proxy host must be a DNS name without a scheme, port or path"
         );
-        let mask = u32::MAX << (32 - prefix);
-        let network = u32::from(network);
         ensure!(
-            network & mask == network,
-            "CIDR must use its network address"
+            !users.is_empty()
+                && users.iter().all(|u| {
+                    !u.is_empty()
+                        && u.len() <= 254
+                        && u.bytes()
+                            .all(|b| b.is_ascii_graphic() && !b",*".contains(&b))
+                }),
+            "configure one or more exact proxy user identities"
         );
-        let scope = Self { network, mask };
-        ensure!(
-            scope.allows(IpAddr::V4(ip)),
-            "LAN IP must belong to the allowed subnet"
-        );
-        Ok(scope)
+        Ok(Self {
+            host,
+            users,
+            identity_header: if oidc {
+                "Factory-Verified-User"
+            } else {
+                "Tailscale-User-Login"
+            },
+        })
     }
-    fn allows(self, peer: IpAddr) -> bool {
-        matches!(peer, IpAddr::V4(ip) if u32::from(ip) & self.mask == self.network)
+
+    fn allows(&self, request: &Request, backend_host: &str) -> bool {
+        request
+            .remote_addr()
+            .is_some_and(|peer| peer.ip().is_loopback())
+            && unique_header(request, "Host").is_some_and(|h| {
+                h == backend_host
+                    || h.eq_ignore_ascii_case(self.host)
+                    || h.strip_suffix(":443")
+                        .is_some_and(|h| h.eq_ignore_ascii_case(self.host))
+            })
+            && unique_header(request, self.identity_header)
+                .is_some_and(|identity| self.users.iter().any(|u| u == identity))
     }
 }
 
@@ -44,7 +69,7 @@ fn fmt_time(v: &Value) -> String {
         .unwrap_or_else(|| "未記録".into())
 }
 
-fn render(s: &Value, replay: &Value, lan: bool, after: &str) -> String {
+fn render(s: &Value, replay: &Value, aggregate: bool, after: &str) -> String {
     let esc = |v: &Value| escape(v.as_str().unwrap_or("—"));
     let n = |v: &Value| v.as_u64().unwrap_or(0);
     let count = |v: &Value| v.as_array().map_or(0, Vec::len);
@@ -58,8 +83,8 @@ fn render(s: &Value, replay: &Value, lan: bool, after: &str) -> String {
         }
         _ => ("stale", "更新停止の可能性"),
     };
-    let scope = if lan {
-        "LAN / 集計のみ"
+    let scope = if aggregate {
+        "プロキシ / 集計のみ"
     } else {
         "ローカル / 詳細"
     };
@@ -109,8 +134,8 @@ fn render(s: &Value, replay: &Value, lan: bool, after: &str) -> String {
         count(&replay["evaluation"]["regressions"]),
         esc(&replay["restored"]["policy"])
     );
-    if lan {
-        out.push_str("<footer>LANビューには報告内容・根拠ID・実行ログを表示しません。</footer>");
+    if aggregate {
+        out.push_str("<footer>集計ビューには報告内容・根拠ID・実行ログを表示しません。</footer>");
     } else {
         out.push_str(
             "<section><div class=\"sectionhead\"><h2>窓口別の報告</h2></div><ul class=\"ports\">",
@@ -172,37 +197,39 @@ fn render(s: &Value, replay: &Value, lan: bool, after: &str) -> String {
     out
 }
 
-pub fn dashboard(path: &Path, port: u16, lan_config: Option<(Ipv4Addr, &str)>) -> Result<()> {
-    let scope = lan_config
-        .map(|(ip, cidr)| Lan::parse(ip, cidr))
+pub fn dashboard(
+    path: &Path,
+    port: u16,
+    proxy_config: Option<(&str, &[String], bool)>,
+) -> Result<()> {
+    let proxy = proxy_config
+        .map(|(host, users, oidc)| ProxyView::new(host, users, oidc))
         .transpose()?;
     let replay = core::demo()?;
-    let (server, host) = listen(lan_config.map_or(Ipv4Addr::LOCALHOST, |x| x.0), port)?;
-    let lan = scope.is_some();
+    let (server, host) = listen(Ipv4Addr::LOCALHOST, port)?;
+    let aggregate = proxy.is_some();
     eprintln!("Factory dashboard listening on http://{host}/");
     for request in server.incoming_requests() {
         let (url, after) = request
             .url()
             .split_once("?after=")
             .unwrap_or((request.url(), ""));
-        if unique_header(&request, "Host") != Some(host.as_str())
-            || scope.is_some_and(|scope| {
-                !request
-                    .remote_addr()
-                    .is_some_and(|peer| scope.allows(peer.ip()))
-            })
-        {
+        let allowed = match &proxy {
+            Some(proxy) => proxy.allows(&request, &host),
+            None => unique_header(&request, "Host") == Some(host.as_str()),
+        };
+        if !allowed {
             reply(request, 403, "text/plain", "Forbidden".into());
         } else if request.method() != &Method::Get || !matches!(url, "/" | "/api/status") {
             reply(request, 404, "text/plain", "Not found".into());
         } else if !after.is_empty()
-            && (lan || after.len() != 64 || !after.bytes().all(|b| b.is_ascii_hexdigit()))
+            && (aggregate || after.len() != 64 || !after.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             reply(request, 400, "text/plain", "Invalid cursor".into());
         } else {
-            match snapshot_for(path, after, lan) {
+            match snapshot_for(path, after, aggregate) {
                 Ok(state) if url == "/" => {
-                    let body = render(&state, &replay, lan, after);
+                    let body = render(&state, &replay, aggregate, after);
                     reply(request, 200, "text/html", body);
                 }
                 Ok(state) => reply(request, 200, "application/json", state.to_string()),
@@ -222,40 +249,36 @@ pub fn dashboard(path: &Path, port: u16, lan_config: Option<(Ipv4Addr, &str)>) -
 mod tests {
     use super::*;
     #[test]
-    fn lan_scope_is_explicit_private_and_subnet_limited() -> Result<()> {
-        let ip = "192.168.1.10".parse()?;
-        let scope = Lan::parse(ip, "192.168.1.0/24")?;
-        assert!(scope.allows("192.168.1.99".parse()?));
-        for peer in ["192.168.2.10", "127.0.0.1", "8.8.8.8", "::1"] {
-            assert!(!scope.allows(peer.parse()?));
-        }
-        for cidr in [
-            "0.0.0.0/0",
-            "192.168.1.7/24",
-            "192.168.2.0/24",
-            "192.168.1.0/33",
-            "192.168.0.0/15",
+    fn proxy_configuration_rejects_wildcards_and_empty_access() {
+        let valid = ["viewer@example.test".to_string()];
+        assert!(ProxyView::new("factory.example.test", &valid, false).is_ok());
+        for host in [
+            "*",
+            "https://factory.example.test",
+            "factory.example.test:443",
+            "100.64.0.1",
+            "factory..test",
         ] {
-            assert!(Lan::parse(ip, cidr).is_err());
+            assert!(ProxyView::new(host, &valid, false).is_err());
         }
-        assert!(Lan::parse(Ipv4Addr::UNSPECIFIED, "192.168.1.0/24").is_err());
-        Ok(())
+        assert!(ProxyView::new("factory.example.test", &[], false).is_err());
+        assert!(ProxyView::new("factory.example.test", &["*".into()], false).is_err());
     }
 
     #[test]
-    fn lan_html_and_status_omit_operational_details() -> Result<()> {
+    fn aggregate_html_and_status_omit_operational_details() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("factory.sqlite");
         core::collect(&mut core::db(&path)?, core::EXAMPLE)?;
         let detail = snapshot_for(&path, "", false)?;
         assert!(detail["issue_items"].is_array());
-        let lan = snapshot_for(&path, "", true)?;
-        assert_eq!(lan["policy"], core::BASE);
+        let aggregate = snapshot_for(&path, "", true)?;
+        assert_eq!(aggregate["policy"], core::BASE);
         for key in ["issue_items", "feedback_ports", "events", "next"] {
-            assert!(lan.get(key).is_none());
+            assert!(aggregate.get(key).is_none());
         }
         let replay = core::demo()?;
-        let shown = render(&lan, &replay, true, "");
+        let shown = render(&aggregate, &replay, true, "");
         assert!(shown.contains("固定の合成ケース"));
         assert!(shown.contains("2 件改善"));
         assert!(!shown.contains("demo-01"));

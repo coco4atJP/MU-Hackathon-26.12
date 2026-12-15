@@ -4,7 +4,7 @@
 
 ## ローカルで試す
 
-動作確認の対象は **Ubuntu 24.04（x86_64）** と **macOS 15（Apple Silicon）** です。Macではローカルでソースからビルドして起動します。VMでの `systemd` 常駐・LAN向け運用と、GitHub Releases向けのビルド済み配布物は、引き続きLinux向けです。
+動作確認の対象は **Ubuntu 24.04（x86_64）** と **macOS 15（Apple Silicon）** です。Macではローカルでソースからビルドして起動します。VMでの `systemd` 常駐・認証プロキシの運用と、GitHub Releases向けのビルド済み配布物は、引き続きLinux向けです。
 
 Rust stable と C コンパイラ（同梱 SQLite のビルド用）が必要です。実行時に Python やモデルの API キーは要りません。
 
@@ -27,7 +27,7 @@ cargo run --locked -- dashboard
 
 - [製品デモ](http://127.0.0.1:8790/)で保存・書き出しの困りごとを選んで送ります。
 - [ダッシュボード](http://127.0.0.1:8787/)で稼働、分類待ち、Swarmのボード取り込み、Dreamingを確認できます。画面を更新すると分類待ち候補と根拠IDが見えます（50件ずつ）。RSI欄の固定リプレイは実データと混ざりません。
-- 既存サイトに埋め込むブラウザSDKとサーバー受け口は [観測キットの導入手順](docs/integration.md)、専用VMでの常駐は [運用ガイド](docs/vm.md) を参照。報告デモ・詳細画面はループバック限定です。VM側でLAN閲覧を有効にすると、集計画面だけを指定サブネットに共有できます。
+- 既存サイトに埋め込むブラウザSDKとサーバー受け口は [観測キットの導入手順](docs/integration.md)、専用VMでの常駐は [運用ガイド](docs/vm.md) を参照。報告デモ・詳細画面はループバック限定です。別端末で見る集計画面は、Tailscale Serve など管理者が設定した認証プロキシに限ります。
 
 - [エージェントテスター](docs/agent-tester.md) は隔離したサンプル画面を操作し、人の報告とは別の調査キューに結果を返します。
 - テスターは報告デモの「短時間収録」から、ローカルデモで、選んだテストタブと任意のマイクを確認できます。認証済みのテスター画面では、一時受付からIssue候補までを接続できます。詳細は [テスター収録の範囲と保存期間](docs/tester-capture.md)。
@@ -85,7 +85,7 @@ bash tests/pilot-service-smoke.sh "$PWD/target/debug/factory"
 python3 tests/release-workflow-smoke.py
 ```
 
-上記は両OSのCIで実行します。スモークテストには Git、Node.js、Python 3、`jq`、`shasum` が必要です。LAN境界テストは、テスト用アドレスを追加できる隔離されたLinuxランナーでのみ実行します。
+上記は両OSのCIで実行します。スモークテストには Git、Node.js、Python 3、`jq`、`shasum` が必要です。認証プロキシの HTTP 境界テストも両OSで実行します。
 
 ## 報告から修正・検証・マージまで
 
