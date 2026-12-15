@@ -13,7 +13,8 @@ runtime = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runtime)
 
 with tempfile.TemporaryDirectory() as d:
-    base = Path(d)
+    # macOS temp directories can be reached through /var or /private/var.
+    base = Path(d).resolve()
     harness = base / "swarm-run.mjs"
     node = base / "node"
     factory = base / "factory"
