@@ -1,15 +1,9 @@
 //! Tool-free worker protocol for the basket pilot only. The operator, never a
 //! report, chooses the executable. Only typed JSON crosses the boundary.
-use super::read_json;
-use anyhow::{Context, Result, ensure};
+pub(crate) use super::model_worker::Worker;
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    io::{Read, Seek, Write},
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::Duration,
-};
-use wait_timeout::ChildExt;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -57,6 +51,9 @@ impl Witness {
 #[derive(Serialize)]
 #[serde(tag = "role", rename_all = "kebab-case")]
 pub(crate) enum Request<'a> {
+    Prompt {
+        prompt: &'a str,
+    },
     Reproducer {
         report: Witness,
     },
@@ -76,51 +73,22 @@ pub(crate) struct Reproduction {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Candidate {
     pub rule: Rule,
-}
-
-pub(crate) struct Worker {
-    path: PathBuf,
+    source: Option<String>,
 }
 
 impl Worker {
-    pub(crate) fn new(path: &Path) -> Result<Self> {
-        let path = path
-            .canonicalize()
-            .context("resolve operator worker executable")?;
-        ensure!(path.is_file(), "worker is not an executable file");
-        Ok(Self { path })
+    pub(crate) fn propose(&self, request: &Request<'_>) -> Result<Rule> {
+        let reply: Candidate = self.call(request)?;
+        let expected = self.model_config.as_ref().map(|_| "model");
+        ensure!(
+            reply.source.as_deref() == expected,
+            "worker did not confirm model inference"
+        );
+        Ok(reply.rule)
     }
 
     pub(crate) fn call<T: serde::de::DeserializeOwned>(&self, request: &Request<'_>) -> Result<T> {
-        let cwd = tempfile::tempdir()?;
-        let mut out = tempfile::tempfile()?;
-        let mut child = Command::new(&self.path)
-            .current_dir(cwd.path())
-            .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("HOME", cwd.path())
-            .stdin(Stdio::piped())
-            .stdout(out.try_clone()?)
-            .stderr(Stdio::null())
-            .spawn()
-            .context("start operator worker")?;
-        let result = (|| -> Result<()> {
-            let mut stdin = child.stdin.take().context("worker stdin")?;
-            serde_json::to_writer(&mut stdin, request)?;
-            stdin.write_all(b"\n")?;
-            drop(stdin);
-            let Some(status) = child.wait_timeout(Duration::from_secs(45))? else {
-                anyhow::bail!("worker timed out");
-            };
-            ensure!(status.success(), "worker exited unsuccessfully");
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        result?;
-        out.rewind()?;
-        read_json(out.take(4097), 4096).context("invalid worker reply")
+        let deadline = Duration::from_secs(if self.model_config.is_some() { 165 } else { 45 });
+        self.call_bounded(request, deadline)
     }
 }

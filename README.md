@@ -37,7 +37,7 @@ cargo run --locked -- dashboard
 | 工程 | この版で動くこと |
 | --- | --- |
 | 収集・Issue | JSONLまたは報告窓口。イベントの重複を排除し、根拠付きのローカル候補を作成。操作シグナルは製品の不具合と区別 |
-| 分類 | 難易度・脅威度・重要度を別々に扱うRustの `DecisionModel`。根拠不足は未判定 |
+| 分類 | 難易度・脅威度・重要度を別々に扱うRustの `DecisionModel`。根拠不足は未判定。明示設定した場合だけ、Issue一覧へ実モデルの助言を表示（キューは変更しない） |
 | Swarm・マージ | 信頼済みのローカル Swarm Harness で読み取り専用ドライラン、外部で作られたログを共有ボードに取り込み。マージ可否は判定のみ |
 | リリース | マージとは別に、同一リビジョン・スモークテスト・戻し先・承認を確認する判定のみ |
 | 監査・RSI | 分類漏れの候補を別の固定評価セットにかけ、承認後に切り替え・ロールバック。Dreaming の合成実験は製品報告と分離 |
@@ -53,6 +53,11 @@ cargo run --locked -- issues
 ```
 
 `collect` は `event_id`、`source`、`area`、`code` の記号だけを受け付けます。入力履歴、個人情報、生ログは送らないでください。既存の Python 版 SQLite は直接開かず、この版の新しいDBを使います。
+
+### オプトインのディシジョンモデル
+
+通常の `issues` はオフラインです。必要なときだけ、実モデルによる分類を
+Issue一覧の `advisory` に追加できます。[設定と入出力の境界](docs/decision-model.md)
 
 ### Swarm Harness
 
@@ -87,3 +92,5 @@ python3 tests/release-workflow-smoke.py
 `cargo run --locked -- swarm-demo` で、報告を起点に差し戻しと修正を経て一時Gitリポジトリへマージする縦切りを確認できます。[実行・監査・リリース](docs/factory-execution.md)
 
 `pilot-serve` は固定サンプルを自動で拾い、検証・ローカルマージ・時間枠ごとのステージングまで実行します。GitHub Actions では、**Build Factory release candidate** と所有者専用の **Publish tested Factory release** を分け、 Factory 自体の検証済みバイナリを GitHub Releases に配布する別経路です。[ローカル実行と公開の手順](docs/factory-execution.md)
+
+実モデルの接続、疎通確認、サンプルの検証配布は [モデルを切り替えて接続する](docs/factory-execution.md#モデルを切り替えて接続する) を参照してください。

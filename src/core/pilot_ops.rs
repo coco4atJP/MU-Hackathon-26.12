@@ -77,7 +77,7 @@ impl Service {
         })
     }
 
-    fn tick(&self, reproducer: &Path, proposer: &Path) -> Result<Value> {
+    fn tick(&self, reproducer: &Path, proposer: (&Path, Option<&Path>)) -> Result<Value> {
         let c = db(&self.db_path)?;
         let known: (Option<String>, Option<u64>) = c.query_row(
             "SELECT order_id,ready_at FROM pilot_service WHERE singleton=1",
@@ -270,14 +270,20 @@ pub fn serve(
     path: &Path,
     stage: &Path,
     reproducer: &Path,
-    proposer: &Path,
+    proposer: (&Path, Option<&Path>),
     window: u64,
     poll: u64,
     once: bool,
 ) -> Result<Option<Value>> {
     ensure!((1..=3600).contains(&poll), "invalid pilot poll interval");
     let reproducer = reproducer.canonicalize().context("locate reproducer")?;
-    let proposer = proposer.canonicalize().context("locate proposer")?;
+    let proposer_path = proposer.0.canonicalize().context("locate proposer")?;
+    let model_config = proposer
+        .1
+        .map(Path::canonicalize)
+        .transpose()
+        .context("locate model configuration")?;
+    let proposer = (proposer_path.as_path(), model_config.as_deref());
     let service = Service::new(path, stage, window)?;
     let mut lock_path = service.db_path.as_os_str().to_os_string();
     lock_path.push(".pilot-service.lock.sqlite3");
@@ -289,7 +295,7 @@ pub fn serve(
         .context("another process already owns this pilot service")?;
     let mut previous: Option<String> = None;
     loop {
-        let status = service.tick(&reproducer, &proposer)?;
+        let status = service.tick(&reproducer, proposer)?;
         if once {
             return Ok(Some(status));
         }
@@ -316,7 +322,10 @@ mod tests {
         let staging = root.path().join("staging");
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("workers/basket_solver.py");
         let s = Service::new(&db_path, &staging, 10)?;
-        assert_eq!(s.tick(&script, &script)?["state"], "waiting-for-report");
+        assert_eq!(
+            s.tick(&script, (&script, None))?["state"],
+            "waiting-for-report"
+        );
         super::super::put(
             &db(&db_path)?,
             &super::super::Event {
@@ -373,7 +382,7 @@ mod tests {
             .expect("the test requires an executable false command");
         let s = Service::new(&db_path, &staging, 10)?;
         pilot::report(&db_path)?;
-        assert!(s.tick(&script, failed).is_err());
+        assert!(s.tick(&script, (failed, None)).is_err());
         let mut c = db(&db_path)?;
         super::super::put(
             &c,
@@ -386,12 +395,12 @@ mod tests {
         )?;
         super::super::sync(&mut c)?;
         for _ in 0..2 {
-            assert!(s.tick(&script, failed).is_err());
+            assert!(s.tick(&script, (failed, None)).is_err());
         }
-        let terminal = s.tick(&script, failed)?;
+        let terminal = s.tick(&script, (failed, None))?;
         assert_eq!(terminal["state"], "no-verified-change");
         let s = Service::new(&db_path, &staging, 10)?;
-        assert_eq!(s.tick(failed, failed)?, terminal);
+        assert_eq!(s.tick(failed, (failed, None))?, terminal);
         assert_eq!(staging.read_dir()?.count(), 0);
         Ok(())
     }
