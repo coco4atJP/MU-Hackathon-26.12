@@ -163,12 +163,13 @@ pub fn snapshot(path: &Path, after: &str) -> Result<Value> {
     snapshot_for(path, after, false)
 }
 fn snapshot_for(path: &Path, after: &str, lan: bool) -> Result<Value> {
-    Ok(snapshot_with_report(path, after, lan)?.0)
+    Ok(snapshot_with_report(path, after, lan, false)?.0)
 }
 fn snapshot_with_report(
     path: &Path,
     after: &str,
     lan: bool,
+    include_report: bool,
 ) -> Result<(Value, Option<board::ProcessingReport>)> {
     let mut s = json!({"heartbeat":null,"last_dream":null,"import_errors":0,"issues":{},
         "policy":null,"feedback_total":0,"dream_findings":0,"board_total":0,
@@ -261,7 +262,11 @@ fn snapshot_with_report(
         None
     };
     let events = board::read(&t, None, 0, 25, true)?;
-    let report = board::latest_run_report(&t)?;
+    let report = if include_report {
+        board::last_imported_run_report(&t)?
+    } else {
+        None
+    };
     s["feedback_ports"] = json!(port_counts);
     s["events"] = json!(events);
     s["issue_items"] = json!(items);

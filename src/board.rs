@@ -152,7 +152,7 @@ pub fn read(
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
         let raw: String = r.get(5)?;
-        let details: Map<String, Value> = serde_json::from_str(&raw).unwrap_or_default();
+        let details: Map<String, Value> = serde_json::from_str(&raw)?;
         let mut item = json!({"seq":r.get::<_,u64>(0)?,"run":r.get::<_,String>(1)?,"origin":r.get::<_,String>(2)?,
             "at":r.get::<_,String>(3)?,"event":r.get::<_,String>(4)?});
         item.as_object_mut().unwrap().extend(details);
@@ -169,82 +169,41 @@ pub struct ProcessingReport {
     pub event_counts: Vec<(String, usize)>,
     pub last_event: String,
     pub last_at: String,
-    pub learned_rules: Vec<String>,
 }
 
-fn push_rule(rules: &mut Vec<String>, raw: &str) {
-    let trimmed = raw.trim();
-    if !trimmed.is_empty() && !rules.iter().any(|existing| existing == trimmed) {
-        rules.push(trimmed.to_owned());
-    }
-}
-
-pub fn latest_run_report(c: &Connection) -> Result<Option<ProcessingReport>> {
-    let Some(run) = c
+pub(crate) fn last_imported_run_report(c: &Connection) -> Result<Option<ProcessingReport>> {
+    let Some((run, last_event, last_at)) = c
         .query_row(
-            "SELECT run FROM swarm_board ORDER BY seq DESC LIMIT 1",
+            "SELECT run,event,at FROM swarm_board ORDER BY seq DESC LIMIT 1",
             [],
-            |r| r.get::<_, String>(0),
+            |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
     else {
         return Ok(None);
     };
-    let mut q =
-        c.prepare("SELECT at,event,details FROM swarm_board WHERE run=? ORDER BY seq ASC")?;
-    let mut rows = q.query([&run])?;
-    let mut started_at: Option<String> = None;
-    let mut first_at: Option<String> = None;
-    let mut event_total = 0usize;
-    let mut event_counts: Vec<(String, usize)> = Vec::new();
-    let mut last_event = String::new();
-    let mut last_at = String::new();
-    let mut learned_rules: Vec<String> = Vec::new();
-    while let Some(r) = rows.next()? {
-        let at: String = r.get(0)?;
-        let event: String = r.get(1)?;
-        let raw_details: String = r.get(2)?;
-        if first_at.is_none() {
-            first_at = Some(at.clone());
-        }
-        if event == "run_start" && started_at.is_none() {
-            started_at = Some(at.clone());
-        }
-        event_total += 1;
-        if let Some((_, count)) = event_counts.iter_mut().find(|(name, _)| name == &event) {
-            *count += 1;
-        } else {
-            event_counts.push((event.clone(), 1));
-        }
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw_details) {
-            for key in ["learned_rule", "learned_rules", "rule", "rules"] {
-                match map.get(key) {
-                    Some(Value::String(s)) => push_rule(&mut learned_rules, s),
-                    Some(Value::Array(items)) => {
-                        for item in items {
-                            if let Value::String(s) = item {
-                                push_rule(&mut learned_rules, s);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        last_event = event;
-        last_at = at;
-    }
-    if event_total == 0 {
-        return Ok(None);
-    }
+    let (started_at, event_total) = c.query_row(
+        "SELECT COALESCE(
+            (SELECT at FROM swarm_board WHERE run=?1 AND event='run_start' ORDER BY seq LIMIT 1),
+            (SELECT at FROM swarm_board WHERE run=?1 ORDER BY seq LIMIT 1)
+         ), COUNT(*) FROM swarm_board WHERE run=?1",
+        [&run],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut q = c.prepare(
+        "SELECT event, COUNT(*) FROM swarm_board WHERE run=?1
+         GROUP BY event ORDER BY MIN(seq) LIMIT 12",
+    )?;
+    let event_counts = q
+        .query_map([&run], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(Some(ProcessingReport {
         run,
-        started_at: started_at.or(first_at).unwrap_or_default(),
+        started_at,
         event_total,
         event_counts,
         last_event,
         last_at,
-        learned_rules,
     }))
 }
 

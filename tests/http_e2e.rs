@@ -109,7 +109,7 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
     std::fs::create_dir_all(&run).unwrap();
     std::fs::write(
         run.join("board.jsonl"),
-        "{\"ts\":\"2026-12-12T09:00:00Z\",\"event\":\"run_start\"}\n",
+        "{\"ts\":\"2026-12-12T09:00:00Z\",\"event\":\"run_start\",\"learned_rule\":\"synthetic-private-rule\"}\n",
     )
     .unwrap();
     let daemon = Service::start(
@@ -233,6 +233,8 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
     assert!(html.contains("処理レポート"));
     assert!(html.contains("run-demo"));
     assert!(!html.contains("学んだルール"));
+    assert!(!html.contains("synthetic-private-rule"));
+    assert!(visible.get("processing_report").is_none());
     assert_eq!(visible["policy"], "exact-v1");
     assert_eq!(visible["feedback_total"], 1);
     assert_eq!(
