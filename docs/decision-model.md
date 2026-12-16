@@ -44,6 +44,8 @@ target/debug/factory --db /path/to/factory.sqlite3 serve \
 
 Rust の `RemoteTriage` は、マップ済みの製品 Issue について次の型付き JSON を
 Worker の標準入力に書きます（全体で 4096 バイト以内、改行終端）。
+設定読み込み時に、各シグナルについて件数上限の最長条件でシリアライズし、
+4096 バイトを超えるマップは起動エラーとして拒否します。
 
 ```json
 {
@@ -63,6 +65,9 @@ Worker の標準入力に書きます（全体で 4096 バイト以内、改行�
 - `recurrence` は件数区分で、1件は `single`、2〜9件は `several`、10件以上は `many` です。
 - `count` は 1〜100000 の整数です。これ以外のキー・型・長さは不正入力として
   Worker が終了コード 20 で拒否します。
+- `detail` が 1024 文字以内でも、JSON エスケープを含むリクエスト全体（改行込み）が
+  4096 バイトを超える場合（4 バイト文字を 1024 個並べた場合など）は、設定読み込み時に
+  「signal map detail makes the worker request too large」で拒否されます。
 
 Worker は設定されたエンドポイントに、次の System One 形式の JSON を POST します。
 
@@ -119,7 +124,8 @@ Worker は公式形状の応答を受け付けます。トップレベルの `mo
 - `confidence` が範囲外・非数値、`probabilities` の形が不正、選択肢外の `choice`、
   未知のキー、トップレベルの重複キーなど構造的な不正があれば、Worker は終了コード 22 で
   失敗します。Rust 側はこれをモデル失敗として扱い、`Baseline` と同じ `Unknown` の
-  保留判断（`classifier: "issue-triage-abstained-v1"`）にフォールバックします。
+  保留判断（`classifier: "issue-triage-abstained-v1"`）にフォールバックします。この失敗は
+  同期済みとしてカーソルを進めません（次回の同期で再試行します）。
 - 通信エラー・タイムアウトは終了コード 21、設定・入力の不正は 20 です。
   Worker の HTTP タイムアウトは約4秒、Rust 側の Worker 期限は6秒で、標準入力・応答・
   信号マップはすべて上限付きで読みます。プロキシは使わず、リダイレクトも追いません。
@@ -197,7 +203,8 @@ detail = "Checkout request times out before payment confirmation; users cannot t
 - `area`/`code` は 1〜64 文字の小文字・数字・`-`・`_` の記号です。
 - `symptom` は上記の固定語彙から選びます。
 - `detail` は任意（既定は空文字列）で、1024 文字以内です。運用者が書いた症状の説明を
-  モデルへ渡します。
+  モデルへ渡します。worker へのリクエスト全体が 4096 バイトに収まることも設定時に
+  検証します。
 - マップは 1〜64 エントリ、ファイル全体で 64 KiB 以内です。キーの重複は拒否します。
 - 未マップの項目と操作シグナルはモデルへ送りません。
 
@@ -209,11 +216,25 @@ detail = "Checkout request times out before payment confirmation; users cannot t
   キャッシュしません。同じ常駐プロセスで新しいイベントが同じ件数区分に増えた場合など、
   同じ入力を再分類するときに再課金を防ぎます。
 - SQLite の `inbox_cursor` は `event_count`・`policy` に加えて `classifier` を保持します
-  （既定 `abstaining-baseline-v1`、`RemoteTriage` は `issue-triage-systemone-v1`）。
+  （既定 `abstaining-baseline-v1`）。`RemoteTriage` の `classifier_id()` は
+  `issue-triage-systemone-v1:<sha256>` で、worker ファイル・モデル設定 JSON・
+  シグナルマップ TOML の実内容から作ります。
   3つが現在のイベント数・ポリシー・`model.classifier_id()` と一致すれば同期を省略します。
 - そのため、新しいイベントがなくても `Baseline` と `RemoteTriage` を切り替えると
-  カーソルが変わり、全 Issue が再同期されます。既存 DB に `classifier` 列がない場合は、
-  DB を開くとき（および同期時）に既定値付きで `ALTER TABLE` して移行します。
+  カーソルが変わり、全 Issue が再同期されます。provider / url / auth / model / detail や
+  worker を変更して `serve` を再起動した場合も `classifier_id()` が変わるため、
+  イベント数が同じでも再分類されます。
+- 分類は書込みトランザクションの外で行い、読取スナップショットの
+  `event_count`・`policy`・`classifier` が書込み時に変わっていれば破棄して取り直します。
+  1件でも失敗・型不正（`Decision.classifier == "issue-triage-abstained-v1"`）があれば
+  `inbox_cursor` を進めません。同じイベントのまま次の `serve` 巡回で再試行され、
+  成功済みの判定はプロセス内キャッシュを再利用します。
+- 既存 DB に `classifier` 列がない場合は、DB を開くとき（および同期時）に既定値付きで
+  `ALTER TABLE` して移行します。`DATABASE_VERSION` は 1 のままで、旧バイナリは追加列を
+  検出しません。旧版へ戻す場合は更新前の DB バックアップを復元するか、新バイナリ停止後に
+  `ALTER TABLE inbox_cursor DROP COLUMN classifier;` を実行してから旧版を起動してください
+  （既存行は保持されます）。列を残したまま旧版を起動すると、旧 `sync` の
+  `INSERT OR REPLACE INTO inbox_cursor VALUES (1,?,?)` が列数不一致で失敗します。
 - 成功時の `Decision.classifier` は `issue-triage-systemone-v1`、棄権時は従来の
   `issue-triage-abstained-v1` です。`Baseline` の `classifier_id()` は
   `abstaining-baseline-v1` の既定実装を使います。

@@ -1,5 +1,9 @@
 //! Advisory decisions over a bounded, operator-selected model port.
-use super::{Baseline, Decision, DecisionModel, Difficulty, Level, model_worker::Worker, token};
+use super::{
+    Baseline, Decision, DecisionModel, Difficulty, Level,
+    model_worker::{MAX_REQUEST_BYTES, Worker},
+    sha, token,
+};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -102,16 +106,13 @@ pub struct RemoteTriage {
     port: JsonDecisionPort,
     signals: BTreeMap<(String, String), Signal>,
     cache: Mutex<BTreeMap<(String, String, Recurrence), Decision>>,
+    classifier_id: String,
 }
 
 /// Compatibility name for callers that used the single-purpose advisory type.
 pub type AdvisoryTriage = RemoteTriage;
 
 impl RemoteTriage {
-    pub fn classifier_id(&self) -> &str {
-        CLASSIFIER
-    }
-
     pub fn new(worker: &Path, model_config: &Path, signal_map: &Path) -> Result<Self> {
         ensure!(signal_map.is_file(), "signal map must be a regular file");
         let mut contents = String::new();
@@ -135,6 +136,10 @@ impl RemoteTriage {
                 "invalid signal map detail"
             );
             ensure!(
+                request_fits(&entry.area, &entry.code, entry.symptom, &entry.detail)?,
+                "signal map detail makes the worker request too large"
+            );
+            ensure!(
                 signals
                     .insert(
                         (entry.area, entry.code),
@@ -147,10 +152,20 @@ impl RemoteTriage {
                 "duplicate signal mapping"
             );
         }
+        let mut identity = Vec::new();
+        identity.extend_from_slice(CLASSIFIER.as_bytes());
+        identity.push(0);
+        identity.extend_from_slice(&std::fs::read(worker)?);
+        identity.push(0);
+        identity.extend_from_slice(&std::fs::read(model_config)?);
+        identity.push(0);
+        identity.extend_from_slice(contents.as_bytes());
+        let classifier_id = format!("{CLASSIFIER}:{}", sha(&identity));
         Ok(Self {
             port: JsonDecisionPort::new(worker, model_config)?,
             signals,
             cache: Mutex::new(BTreeMap::new()),
+            classifier_id,
         })
     }
 
@@ -204,6 +219,7 @@ impl RemoteTriage {
 
 impl DecisionModel for RemoteTriage {
     fn classify(&self, area: &str, code: &str, count: usize) -> Decision {
+        let count = count.min(100_000);
         let fallback = || Baseline.classify(area, code, count);
         let Some(signal) = self.signals.get(&(area.to_owned(), code.to_owned())) else {
             return fallback();
@@ -251,6 +267,24 @@ impl DecisionModel for RemoteTriage {
     }
 
     fn classifier_id(&self) -> &str {
-        CLASSIFIER
+        &self.classifier_id
     }
+
+    fn classification_complete(&self, decision: &Decision) -> bool {
+        decision.classifier != ABSTAINED_CLASSIFIER
+    }
+}
+
+fn request_fits(area: &str, code: &str, symptom: Symptom, detail: &str) -> Result<bool> {
+    let request = TriageRequest {
+        role: "issue-triage-v1",
+        area,
+        code,
+        symptom,
+        detail,
+        recurrence: Recurrence::Several,
+        count: 100_000,
+    };
+    // Worker::call_bounded appends one newline and requires the total to fit.
+    Ok(serde_json::to_vec(&request)?.len() < MAX_REQUEST_BYTES)
 }
