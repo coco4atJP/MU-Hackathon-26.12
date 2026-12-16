@@ -256,7 +256,7 @@ fn tick(c: &mut Connection, cfg: &Config, model: &dyn DecisionModel, tick: u64) 
     cfg.heartbeat(progress + 2, true)?;
     sync_with_model(c, model)?;
     cfg.heartbeat(progress + 3, true)?;
-    let delivery = jobs::dispatch(c, cfg)?;
+    let delivery = jobs::dispatch(c, cfg, model.classifier_id())?;
     cfg.heartbeat(progress + 4, true)?;
     let changes = learn::improve(c, cfg)?;
     let blocked =

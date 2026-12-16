@@ -9,11 +9,42 @@ struct Job<'a> {
     kind: String,
     state: String,
     attempts: usize,
+    limit: usize,
+    input: (String, i64),
     previous: Value,
     receipt: Value,
 }
 
-fn select<'a>(c: &Connection, cfg: &'a Config) -> Result<Option<Job<'a>>> {
+fn synchronized(c: &Connection, classifier: &str) -> Result<bool> {
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM inbox_cursor WHERE id=1 AND classifier=?
+        AND event_count=(SELECT COUNT(*) FROM events) AND policy=(SELECT policy FROM config WHERE slot=1))",
+        [classifier],|row|row.get(0))?)
+}
+
+// The producer is append-only. Unrelated signals may arrive while tests
+// run. Count only evidence that the active triage policy binds to this job.
+fn inputs(c: &Connection, r: &Route) -> Result<(String, i64)> {
+    let policy = crate::core::Policy::load(c)?;
+    let mut stmt = c.prepare(
+        "SELECT code,COUNT(*) FROM events WHERE area=? AND source!='interaction' GROUP BY code",
+    )?;
+    let mut rows = stmt.query([&r.area])?;
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        if policy.normalize(&row.get::<_, String>(0)?) == r.code {
+            count += row.get::<_, i64>(1)?;
+        }
+    }
+    Ok((policy.id().into(), count))
+}
+
+fn select<'a>(
+    c: &Connection,
+    cfg: &'a Config,
+    classifier: &str,
+    budget: usize,
+) -> Result<Option<Job<'a>>> {
+    let fresh = synchronized(c, classifier)?;
     let mut selected = None;
     let mut priority = None;
     for r in &cfg.routes {
@@ -41,9 +72,7 @@ fn select<'a>(c: &Connection, cfg: &'a Config) -> Result<Option<Job<'a>>> {
                 &row.get::<_, String>(2)?,
             )?);
         }
-        if ids.is_empty() || held {
-            continue;
-        }
+
         let kind = if kinds.contains("product") {
             "product"
         } else {
@@ -66,6 +95,7 @@ fn select<'a>(c: &Connection, cfg: &'a Config) -> Result<Option<Job<'a>>> {
         let receipt: Value = serde_json::from_str(receipt.as_deref().unwrap_or("null"))?;
         let rank = match state.as_str() {
             "committing" | "running" => 0,
+            _ if !fresh || held || kinds.is_empty() => continue,
             "waiting"
                 if learn::approval(
                     cfg,
@@ -89,6 +119,8 @@ fn select<'a>(c: &Connection, cfg: &'a Config) -> Result<Option<Job<'a>>> {
                 kind,
                 state,
                 attempts,
+                limit: budget.min(r.personas.len()),
+                input: inputs(c, r)?,
                 previous: serde_json::from_str(&previous)?,
                 receipt,
             });
@@ -107,9 +139,7 @@ fn finish(c: &mut Connection, j: &Job<'_>, n: usize, persona: &str, result: &Val
     };
     let state = match outcome {
         "blocked" if result["receipt"]["status"] == "needs-approval" => "waiting",
-        "review-rejected" | "test-failed" | "interrupted" | "adapter-error"
-            if n < j.route.personas.len() =>
-        {
+        "review-rejected" | "test-failed" | "interrupted" | "adapter-error" if n < j.limit => {
             "queued"
         }
         "review-rejected" | "test-failed" | "interrupted" | "adapter-error" => "exhausted",
@@ -147,8 +177,12 @@ fn finish(c: &mut Connection, j: &Job<'_>, n: usize, persona: &str, result: &Val
     Ok(())
 }
 
-pub(super) fn dispatch(c: &mut Connection, cfg: &Config) -> Result<Value> {
-    let Some(j) = select(c, cfg)? else {
+pub(super) fn dispatch(c: &mut Connection, cfg: &Config, classifier: &str) -> Result<Value> {
+    let budget = cfg.budget()?;
+    let snapshot = c.transaction()?;
+    let selected = select(&snapshot, cfg, classifier, budget)?;
+    snapshot.commit()?;
+    let Some(j) = selected else {
         return Ok(Value::Null);
     };
     let r = j.route;
@@ -181,10 +215,20 @@ pub(super) fn dispatch(c: &mut Connection, cfg: &Config) -> Result<Value> {
     } else {
         j.attempts + 1
     };
+    if n > j.limit {
+        c.execute(
+            "UPDATE cycle_jobs SET state='exhausted',at=? WHERE job=?",
+            params![now(), j.id],
+        )?;
+        return Ok(json!({"state":"blocked","reason":"attempt-budget","job":j.id}));
+    }
     let persona = personas.get(n - 1).context("changed route budget")?;
     let issue = json!({"id":j.id,"area":r.area,"code":r.code,"kind":j.kind,"attempt":n,"persona":persona,"previous":j.previous});
     ensure!(cfg.permitted()?, "delivery paused");
-    let tx = c.transaction()?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !synchronized(&tx, classifier)? || inputs(&tx, r)? != j.input {
+        return Ok(Value::Null);
+    }
     tx.execute("INSERT INTO cycle_jobs VALUES(?,?,?,'running',?,'null',NULL,?)
         ON CONFLICT(job) DO UPDATE SET state='running',attempts=excluded.attempts,receipt=NULL,at=excluded.at",
         params![j.id,r.area,r.code,n,now()])?;
@@ -202,10 +246,17 @@ pub(super) fn dispatch(c: &mut Connection, cfg: &Config) -> Result<Value> {
         if decision.status != "allow" {
             return Ok(false);
         }
-        c.execute(
+        let commit = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if inputs(&commit, r)? != j.input {
+            receipt["status"] = json!("blocked");
+            receipt["reason"] = json!("inbox-changed");
+            return Ok(false);
+        }
+        commit.execute(
             "UPDATE cycle_jobs SET state='committing',receipt=? WHERE job=?",
             params![receipt.to_string(), j.id],
         )?;
+        commit.commit()?;
         Ok(true)
     });
     let mut result = match outcome {

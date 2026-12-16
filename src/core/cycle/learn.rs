@@ -184,6 +184,10 @@ fn consider(
     if decision.status == "allow" {
         ensure!(fixed > 0 && regressions == 0, "unsafe improvement verdict");
     }
+    ensure!(
+        sha(&fs::read(cfg.control.join("eval.json"))?) == candidate.suite,
+        "evaluation suite changed during comparison"
+    );
     let t = c.transaction()?;
     t.execute(
         "INSERT OR REPLACE INTO cycle_changes VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -322,7 +326,10 @@ pub(super) fn improve(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
             proposed: &persona,
             evidence: &job,
             suite: &hash,
-            contract: sha(&serde_json::to_vec(route)?),
+            contract: sha(&serde_json::to_vec(&(
+                route,
+                sha(&fs::read(&route.delivery)?),
+            ))?),
         };
         if let Some(result) = consider(c, cfg, candidate, || {
             let (mut fixed, mut regressions) = (0, 0);
@@ -413,21 +420,23 @@ fn design(
                FROM cycle_evidence WHERE area=?1 AND code=?2 AND source IN ('test','review')
                UNION ALL SELECT event_id,source,code,rowid,1 FROM events WHERE area=?1
                  AND source IN ('human','tester','review','runtime','agent-tester') AND code=?2
-             ) AS observations WHERE NOT EXISTS(SELECT 1 FROM cycle_designs d WHERE d.probe=?3 AND d.evidence=observations.evidence)
+             ) AS observations WHERE NOT EXISTS(SELECT 1 FROM cycle_designs d WHERE d.probe=?3 AND d.evidence=observations.evidence AND (d.proposed IS NOT NULL OR d.tries>=2))
              ORDER BY priority,seq DESC LIMIT 1",
             params![p.area,p.code,p.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         let current = p.current(c)?;
         let previous = serde_json::to_string(&current)?;
         let slot = format!("steps/{}", p.id);
         let mut fresh = false;
-        if let Some((evidence, source, signal)) = signal {
+        let awaiting:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM cycle_changes WHERE slot=? AND target='feedback' AND status='needs-approval')",[&slot],|r|r.get(0))?;
+        if !awaiting && let Some((evidence, source, signal)) = signal {
             ensure!(
                 cfg.permitted()? && token(&signal),
                 "probe design paused or invalid signal"
             );
             let id = sha(&serde_json::to_vec(&(&p.id, &evidence))?);
             c.execute(
-                "INSERT OR IGNORE INTO cycle_designs VALUES(?,?,?,?,NULL,?)",
+                "INSERT INTO cycle_designs(id,probe,evidence,prior,at) VALUES(?,?,?,?,?)
+                 ON CONFLICT(id) DO UPDATE SET prior=excluded.prior,at=excluded.at,tries=cycle_designs.tries+1",
                 params![id, p.id, evidence, previous, now()],
             )?;
             let req = json!({"role":"design-probe","probe":p.id,"area":p.area,"code":p.code,"allowed":p.allowed,

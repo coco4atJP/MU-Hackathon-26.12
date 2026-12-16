@@ -86,6 +86,46 @@ class Cycle(unittest.TestCase):
         self.assertEqual((retried["persona"], retried["state"]), ("frontend", "review-rejected"))
         self.assertEqual(self.head(), regression)
 
+    def test_attempt_ceiling_applies_before_retry(self):
+        (self.control / "policy.toml").write_text("max_attempts = 1\n")
+        self.assertEqual(self.tick()["delivery"]["state"], "review-rejected")
+        result = self.tick()
+        self.assertIsNone(result["delivery"])
+        self.assertEqual(result["summary"]["attempts"], 1)
+        self.assertEqual(self.cli("cycle-status")["jobs"][0]["state"], "exhausted")
+        self.assertEqual(self.head(), self.base)
+
+    def test_new_evidence_during_review_invalidates_the_receipt(self):
+        self.assertEqual(self.tick()["delivery"]["state"], "review-rejected")
+        # A concurrent producer reports a related failure while review runs.
+        review = self.root / "review.py"
+        with review.open("a") as f:
+            f.write("""
+import sqlite3
+from pathlib import Path
+with sqlite3.connect(Path(__file__).parent / 'factory.sqlite3') as db:
+    db.execute("INSERT INTO events VALUES('new-report','human','editor','draft-lost')")
+""")
+        rejected = self.tick()["delivery"]
+        self.assertEqual(rejected["receipt"]["reason"], "inbox-changed")
+        self.assertEqual(rejected["state"], "blocked")
+        self.assertEqual(self.head(), self.base)
+
+    def test_recover_after_git_commit_before_sqlite_receipt(self):
+        import sqlite3
+        self.tick()
+        merged = self.tick()["delivery"]
+        self.assertEqual(merged["state"], "merged")
+        with sqlite3.connect(self.root / "factory.sqlite3") as connection:
+            connection.execute("UPDATE cycle_jobs SET state='committing'")
+            connection.execute("UPDATE cycle_attempts SET outcome='running' WHERE n=2")
+            connection.execute("UPDATE factory_issues SET state='inactive'")
+        result = self.tick()
+        self.assertTrue(result["delivery"]["recovered"])
+        self.assertEqual(result["summary"]["attempts"], 2)
+        self.assertEqual(result["summary"]["merges"], 1)
+        self.assertEqual(self.head(), merged["head"])
+
     def test_false_alarm_in_negative_control_vetoes_probe(self):
         # Replace the candidate only. The operator's saved expected outcomes stay fixed.
         (self.root / "probe.py").write_text(

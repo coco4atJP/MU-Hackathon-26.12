@@ -24,5 +24,5 @@ CREATE TABLE IF NOT EXISTS cycle_attempts(
 );
 CREATE TABLE IF NOT EXISTS cycle_designs(
     id TEXT PRIMARY KEY,probe TEXT NOT NULL,evidence TEXT NOT NULL,prior TEXT NOT NULL,
-    proposed TEXT,at INTEGER NOT NULL
+    proposed TEXT,at INTEGER NOT NULL,tries INTEGER NOT NULL DEFAULT 1
 );

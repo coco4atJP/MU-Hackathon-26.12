@@ -78,18 +78,31 @@ impl Config {
             && p.expires_at - p.issued_at <= 121)
     }
 
-    pub(super) fn gate(&self, receipt: &Value) -> Result<Verdict> {
+    pub(super) fn budget(&self) -> Result<usize> {
+        let result: Value = self.ask("budget", None)?;
+        let n = result["max_attempts"].as_u64().context("invalid budget")?;
+        ensure!((1..=8).contains(&n), "monitor paused or invalid budget");
+        Ok(n as usize)
+    }
+
+    fn ask<T: serde::de::DeserializeOwned>(
+        &self,
+        action: &str,
+        receipt: Option<&Value>,
+    ) -> Result<T> {
         ensure!(self.permitted()?, "controller paused or permit expired");
         let mut cmd = Command::new(&self.monitor);
-        cmd.arg("check").arg("--control").arg(&self.control);
-        if let Some(m) = &self.monitor_model {
+        cmd.arg(action).arg("--control").arg(&self.control);
+        if receipt.is_some()
+            && let Some(m) = &self.monitor_model
+        {
             cmd.arg("--decision-worker")
                 .arg(&m.worker)
                 .arg("--decision-config")
                 .arg(&m.config);
         }
         let mut input = tempfile::tempfile()?;
-        serde_json::to_writer(&mut input, receipt)?;
+        serde_json::to_writer(&mut input, &receipt)?;
         input.rewind()?;
         let mut output = tempfile::tempfile()?;
         let mut child = cmd
@@ -106,7 +119,11 @@ impl Config {
         };
         ensure!(status.success(), "monitor refused receipt");
         output.rewind()?;
-        let result: Verdict = read_json(output, 2048)?;
+        read_json(output, 2048)
+    }
+
+    pub(super) fn gate(&self, receipt: &Value) -> Result<Verdict> {
+        let result: Verdict = self.ask("check", Some(receipt))?;
         ensure!(
             receipt["digest"] == result.digest
                 && matches!(

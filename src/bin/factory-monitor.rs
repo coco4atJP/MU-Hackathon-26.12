@@ -21,6 +21,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Retrieve the operator's attempt ceiling before spending a worker slot.
+    Budget {
+        #[arg(long)]
+        control: PathBuf,
+    },
     /// Evaluate one trusted verifier receipt from stdin. No state mutations.
     Check {
         #[arg(long)]
@@ -309,6 +314,10 @@ impl Watch {
 
 fn main() -> Result<()> {
     match Cli::parse().action {
+        Action::Budget { control } => {
+            let attempts = policy(&control)?.map_or(0, |p| p.max_attempts);
+            println!("{}", json!({"max_attempts": attempts}));
+        }
         Action::Check {
             control,
             decision_worker,
