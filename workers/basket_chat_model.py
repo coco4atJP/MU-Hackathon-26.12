@@ -58,7 +58,7 @@ def result(plain, choices):
 
 def main():
     try:
-        url, headers, model = config()
+        url, headers, model, _provider = config()
     except (ValueError, OSError, KeyError, TypeError):
         return 20
     try:

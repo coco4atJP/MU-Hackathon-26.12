@@ -3,7 +3,8 @@
 `DecisionModel` は、Issue の難易度・脅威度・重要度を分類する差し替え可能な境界です。
 既定の `Baseline` は常に `Unknown` を返して判断を保留し、モデル呼び出しは行いません。
 明示的に設定したときだけ、`workers/issue_decision_model.py` が
-**System One 形式**（状態 `state` と型付き質問 `questions` を POST し、
+**System One 形式**（状態（Liquid は `state`、Gemini は `input` テキスト）と
+型付き質問 `questions` を POST し、
 選択肢ごとの確率 `probabilities` と信頼度 `confidence` を回答として受け取る。自由文の
 出力トークンは生成しない）でモデルに問い合わせます。
 
@@ -11,9 +12,9 @@
 実際のキュー状態を変更できるのは、`serve` にモデル設定を渡して受信箱同期を回す場合だけです。
 
 > **未検証の前提:** このVMには実プロバイダーのキーがまだなく、実接続は未検証です。
-> リクエスト/レスポンス形状は System One の一般的な形式に従って実装しています。
-> キーを入手した時点で各プロバイダーの公式ドキュメントと照合し、必要なら Worker の
-> 形状を合わせてください。
+> リクエスト/レスポンス形状は Liquid / Gemini 両公式ドキュメントに合わせてあります
+> （質問は `instructions` + `criteria`、Gemini は `input`、応答の `model`/`usage`/`type` 許容）。
+> 残る未検証は実キーでの疎通と `confidence` の分布です。
 
 ## `serve` で受信箱のトリアージに使う
 
@@ -77,34 +78,40 @@ Worker は設定されたエンドポイントに、次の System One 形式の 
     "count": 2
   },
   "questions": {
-    "difficulty": {"type": "choice", "options": ["small", "medium", "large", "unknown"]},
-    "threat": {"type": "choice", "options": ["low", "medium", "high", "unknown"]},
-    "importance": {"type": "choice", "options": ["low", "medium", "high", "unknown"]}
+    "difficulty": {
+      "type": "choice",
+      "instructions": "How much work is fixing this issue likely to take?",
+      "criteria": {"small": "...", "medium": "...", "large": "...", "unknown": "..."}
+    },
+    "threat": {"type": "choice", "instructions": "...", "criteria": {"low": "...", "medium": "...", "high": "...", "unknown": "..."}},
+    "importance": {"type": "choice", "instructions": "...", "criteria": {"low": "...", "medium": "...", "high": "...", "unknown": "..."}}
   }
 }
 ```
 
-`state` には **`detail`（運用者が書いた症状の説明）を設計上含めます**。
+Gemini の場合は同じ内容を `state` の代わりに `input` テキスト
+（`key: value` の行形式）で送ります。状態には **`detail`（運用者が書いた症状の説明）を設計上含めます**。
 `detail` には利用者の本文・個人情報・秘密情報・イベントID・生ログを書かないでください。
 未マップの `area`/`code`・操作シグナル・報告文・画面・音声はモデルへ送りません。
 `area`/`code` はマップに登録した固定の識別子だけです。
 
 ### 応答の解析と信頼度
 
-Worker は次のどちらかの形の応答を受け付けます。
+Worker は公式形状の応答を受け付けます。トップレベルの `model` / `usage` と
+各 answer の `type: "choice"` は許容し、それ以外の未知キーは拒否します。
+`probabilities` は省略可能です。
 
 ```json
 {
+  "model": "d1.3",
   "answers": {
-    "difficulty": {"choice": "small", "confidence": 0.9, "probabilities": {"small": 0.9, "medium": 0.05, "large": 0.01, "unknown": 0.04}},
-    "threat": {"choice": "low", "confidence": 0.8, "probabilities": {"low": 0.8, "medium": 0.1, "high": 0.05, "unknown": 0.05}},
-    "importance": {"choice": "high", "confidence": 0.85, "probabilities": {"low": 0.05, "medium": 0.1, "high": 0.85, "unknown": 0.0}}
-  }
+    "difficulty": {"type": "choice", "choice": "small", "confidence": 0.9, "probabilities": {"small": 0.9, "medium": 0.05, "large": 0.01, "unknown": 0.04}},
+    "threat": {"type": "choice", "choice": "low", "confidence": 0.8, "probabilities": {"low": 0.8, "medium": 0.1, "high": 0.05, "unknown": 0.05}},
+    "importance": {"type": "choice", "choice": "high", "confidence": 0.85, "probabilities": {"low": 0.05, "medium": 0.1, "high": 0.85, "unknown": 0.0}}
+  },
+  "usage": {"input_tokens": 123}
 }
 ```
-
-または `answers` の入れ子を使わず、トップレベルに `difficulty`・`threat`・`importance` を
-並べた形です。`probabilities` は省略可能です。
 
 - `choice` は各質問の選択肢のいずれかでなければなりません。
 - `confidence` は省略できます（省略時は `choice` をそのまま採用）。指定する場合は

@@ -79,7 +79,7 @@ def config():
             headers["x-goog-api-key"] = key
         else:
             headers["Authorization"] = "Bearer " + key
-    return url, headers, model
+    return url, headers, model, obj.get("provider")
 
 
 def fetch_json(url, headers, payload, timeout):

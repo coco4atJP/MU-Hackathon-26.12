@@ -13,6 +13,38 @@ QUESTIONS = {
     "threat": ("low", "medium", "high", "unknown"),
     "importance": ("low", "medium", "high", "unknown"),
 }
+QUESTION_SPECS = {
+    "difficulty": {
+        "type": "choice",
+        "instructions": "How much work is fixing this issue likely to take?",
+        "criteria": {
+            "small": "A localized fix, likely hours of work.",
+            "medium": "A contained change across a few components, likely days of work.",
+            "large": "A broad or architectural change, likely weeks of work.",
+            "unknown": "The evidence is insufficient to estimate the effort.",
+        },
+    },
+    "threat": {
+        "type": "choice",
+        "instructions": "How severe is the harm or risk if this issue is left unfixed?",
+        "criteria": {
+            "low": "Minor inconvenience with no data loss or security impact.",
+            "medium": "Noticeable disruption, degraded function, or limited data risk.",
+            "high": "Data loss, security exposure, or major service disruption.",
+            "unknown": "The evidence is insufficient to estimate the severity.",
+        },
+    },
+    "importance": {
+        "type": "choice",
+        "instructions": "How important is fixing this issue relative to other work?",
+        "criteria": {
+            "low": "Cosmetic or rare; can wait indefinitely.",
+            "medium": "Affects regular use and should be scheduled.",
+            "high": "Blocks core workflows or many users; fix soon.",
+            "unknown": "The evidence is insufficient to estimate the importance.",
+        },
+    },
+}
 REQUEST_KEYS = {"role", "area", "code", "symptom", "detail", "recurrence", "count"}
 CONFIDENCE_THRESHOLD = 0.5
 
@@ -41,7 +73,7 @@ def validate_request(request):
     return request
 
 
-def payload(request, model):
+def payload(request, model, provider):
     state = {
         "area": request["area"],
         "code": request["code"],
@@ -50,16 +82,17 @@ def payload(request, model):
         "recurrence": request["recurrence"],
         "count": request["count"],
     }
-    questions = {
-        name: {"type": "choice", "options": list(options)}
-        for name, options in QUESTIONS.items()
-    }
-    return {"model": model, "state": state, "questions": questions}
+    if provider == "gemini":
+        # Gemini Decision takes the situation as `input` text, not `state`.
+        text = "\n".join(f"{key}: {value}" for key, value in state.items())
+        return {"model": model, "input": text, "questions": QUESTION_SPECS}
+    return {"model": model, "state": state, "questions": QUESTION_SPECS}
 
 
 def parse_answer(answer, options):
-    if (not isinstance(answer, dict) or not set(answer) <= {"choice", "confidence", "probabilities"}
-            or "choice" not in answer):
+    if (not isinstance(answer, dict)
+            or not set(answer) <= {"type", "choice", "confidence", "probabilities"}
+            or "choice" not in answer or answer.get("type", "choice") != "choice"):
         raise ValueError("invalid answer shape")
     choice = answer["choice"]
     if not isinstance(choice, str) or choice not in options:
@@ -87,12 +120,9 @@ def parse_response(raw):
     response = decode(raw)
     if not isinstance(response, dict):
         raise ValueError("invalid response")
-    if set(response) == {"answers"}:
-        answers = response["answers"]
-    elif set(response) == set(QUESTIONS):
-        answers = response
-    else:
+    if "answers" not in response or not set(response) <= {"model", "answers", "usage"}:
         raise ValueError("invalid response shape")
+    answers = response["answers"]
     if not isinstance(answers, dict) or set(answers) != set(QUESTIONS):
         raise ValueError("invalid answers")
     return {name: parse_answer(answers[name], options) for name, options in QUESTIONS.items()}
@@ -100,12 +130,12 @@ def parse_response(raw):
 
 def main():
     try:
-        url, headers, model = config()
+        url, headers, model, provider = config()
         request = validate_request(decode(read_bounded(sys.stdin.buffer, 4096)))
     except (ValueError, OSError, KeyError, TypeError):
         return 20
     try:
-        raw = fetch_json(url, headers, payload(request, model), timeout=4)
+        raw = fetch_json(url, headers, payload(request, model, provider), timeout=4)
     except (ValueError, OSError, KeyError, TypeError):
         return 21
     try:

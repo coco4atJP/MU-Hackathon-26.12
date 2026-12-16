@@ -15,25 +15,22 @@ WORKER = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else ROOT / "workers" 
 CALLS = []
 MODE = "normal"
 DETAIL = "Editor write requests time out before confirmation."
-QUESTION_SPEC = {
-    "difficulty": {"type": "choice", "options": ["small", "medium", "large", "unknown"]},
-    "threat": {"type": "choice", "options": ["low", "medium", "high", "unknown"]},
-    "importance": {"type": "choice", "options": ["low", "medium", "high", "unknown"]},
-}
+sys.path.insert(0, str(ROOT / "workers"))
+from issue_decision_model import QUESTION_SPECS as QUESTION_SPEC  # noqa: E402
 
 
 def answers(confidence=0.9):
     return {
         "difficulty": {
-            "choice": "small", "confidence": confidence,
+            "type": "choice", "choice": "small", "confidence": confidence,
             "probabilities": {"small": 0.9, "medium": 0.05, "large": 0.01, "unknown": 0.04},
         },
         "threat": {
-            "choice": "low", "confidence": confidence,
+            "type": "choice", "choice": "low", "confidence": confidence,
             "probabilities": {"low": 0.9, "medium": 0.05, "high": 0.01, "unknown": 0.04},
         },
         "importance": {
-            "choice": "high", "confidence": confidence,
+            "type": "choice", "choice": "high", "confidence": confidence,
             "probabilities": {"low": 0.01, "medium": 0.04, "high": 0.9, "unknown": 0.05},
         },
     }
@@ -72,7 +69,7 @@ class Endpoint(BaseHTTPRequestHandler):
                 payload["difficulty"]["choice"] = "extra"
             elif MODE == "shape":
                 payload["importance"]["confidence"] = 1.5
-            body = json.dumps({"answers": payload}).encode()
+            body = json.dumps({"model": "decision-test", "answers": payload, "usage": {"input_tokens": 10}}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -145,10 +142,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server, tempfile.Tempora
     assert call["api_key"] == "fixture-key" and call["authorization"] is None
     assert upstream["model"] == "decision-test"
     assert upstream["questions"] == QUESTION_SPEC
-    assert upstream["state"] == {
-        "area": "internal-editor", "code": "write-timeout", "symptom": "request-timeout",
-        "detail": DETAIL, "recurrence": "several", "count": 2,
-    }
+    assert "state" not in upstream
+    assert upstream["input"] == (
+        "area: internal-editor\ncode: write-timeout\nsymptom: request-timeout\n"
+        f"detail: {DETAIL}\nrecurrence: several\ncount: 2"
+    )
     assert "private-receipt" not in repr(upstream)
     assert "unknown-code" not in repr(upstream)
     # Hold a SQLite write lock while a slow decision runs. The explicit CLI never
@@ -168,8 +166,27 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server, tempfile.Tempora
     assert all(low["decision"][k] == "unknown" for k in ("difficulty", "threat", "importance"))
     MODE = "top_level"
     top = named(invoke(db, *opt_in), "write-timeout")["advisory"]
-    assert top["suggested_queue"] == "prioritized-backlog"
-    assert top["decision"]["classifier"] == "issue-triage-systemone-v1"
+    assert top["suggested_queue"] == "needs-triage"
+    assert top["decision"]["classifier"] == "issue-triage-abstained-v1"
+    # Liquid shape: state JSON + bearer auth, same questions.
+    MODE = "normal"
+    liquid_cfg = temp / "liquid.json"
+    liquid_cfg.write_text(json.dumps({
+        "provider": "liquid", "url": f"http://127.0.0.1:{server.server_port}/v1/decisions",
+        "model": "d1-test", "auth": "bearer", "key_file": "api-key",
+    }))
+    liquid = invoke(db, "issues", "--decision-config", liquid_cfg,
+                    "--decision-worker", WORKER, "--decision-signal-map", catalog)
+    assert named(liquid, "write-timeout")["advisory"]["suggested_queue"] == "prioritized-backlog"
+    liquid_call = CALLS[-1]
+    assert liquid_call["authorization"] == "Bearer fixture-key" and liquid_call["api_key"] is None
+    assert liquid_call["request"]["model"] == "d1-test"
+    assert liquid_call["request"]["questions"] == QUESTION_SPEC
+    assert liquid_call["request"]["state"] == {
+        "area": "internal-editor", "code": "write-timeout", "symptom": "request-timeout",
+        "detail": DETAIL, "recurrence": "several", "count": 2,
+    }
+    assert "input" not in liquid_call["request"]
     MODE = "normal"
     assert invoke(db, "issues") == baseline
     # serve constructs RemoteTriage once and persists the System One queue.
