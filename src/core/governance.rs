@@ -149,6 +149,10 @@ fn control_path(path: &str) -> bool {
                 | "ci"
                 | "tests"
                 | "fixtures"
+                | "http"
+                | "http.rs"
+                | "dashboard.rs"
+                | "tester"
                 | "work_orders.rs"
                 | "pilot.rs"
                 | "pilot_worker.rs"
@@ -375,6 +379,11 @@ mod tests {
             "src/core/model_worker.rs",
             "src/core/decision_remote.rs",
             "runtime/pi/package-lock.json",
+            "src/http.rs",
+            "src/http/dashboard.rs",
+            "src/http/dashboard.js",
+            "tester/agent-browser.mjs",
+            "tester/editor.html",
             "src/core/governance.rs",
             "src/permissions.rs",
             "src/monitor.rs",

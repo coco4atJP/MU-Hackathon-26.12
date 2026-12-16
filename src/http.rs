@@ -182,6 +182,9 @@ fn snapshot_with_report(
                 .clone(),
         );
     }
+    if include_report && !lan {
+        s["processing_report"] = Value::Null;
+    }
     if !path.exists() {
         return Ok((s, None));
     }
@@ -205,7 +208,8 @@ fn snapshot_with_report(
         .unwrap_or_default();
     let issue_counts = counts(
         &t,
-        "SELECT state,COUNT(*) FROM factory_issues GROUP BY state",
+        "SELECT state,COUNT(*) FROM factory_issues
+         WHERE state!='inactive' GROUP BY state",
     )?;
     s["heartbeat"] = json!(state.0);
     s["last_dream"] = json!(state.1);
@@ -267,6 +271,9 @@ fn snapshot_with_report(
     } else {
         None
     };
+    if include_report && !lan {
+        s["processing_report"] = json!(report.as_ref());
+    }
     s["feedback_ports"] = json!(port_counts);
     s["events"] = json!(events);
     s["issue_items"] = json!(items);
