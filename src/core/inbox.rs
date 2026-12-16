@@ -1,6 +1,6 @@
 //! Rebuild the local issue projection atomically from append-only events.
 use super::{
-    Baseline, Policy, clock, sha,
+    Baseline, DecisionModel, Policy, clock, sha,
     triage::{Kind, analyze},
 };
 use anyhow::{Result, ensure};
@@ -13,18 +13,54 @@ fn issue_id(kind: &str, area: &str, code: &str) -> String {
     sha(format!(r#"["{kind}", "{area}", "{code}"]"#).as_bytes())
 }
 
+pub(super) fn ensure_cursor_classifier(c: &Connection) -> Result<()> {
+    let (table_exists, has_classifier) = {
+        let mut q = c.prepare("PRAGMA table_info(inbox_cursor)")?;
+        let mut rows = q.query([])?;
+        let mut table_exists = false;
+        let mut has_classifier = false;
+        while let Some(row) = rows.next()? {
+            table_exists = true;
+            if row.get::<_, String>(1)? == "classifier" {
+                has_classifier = true;
+            }
+        }
+        (table_exists, has_classifier)
+    };
+    if table_exists && !has_classifier {
+        c.execute(
+            "ALTER TABLE inbox_cursor ADD COLUMN classifier TEXT NOT NULL DEFAULT 'abstaining-baseline-v1'",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn sync(c: &mut Connection) -> Result<usize> {
+    sync_with_model(c, &Baseline)
+}
+
+pub fn sync_with_model(c: &mut Connection, model: &dyn DecisionModel) -> Result<usize> {
+    ensure_cursor_classifier(c)?;
     let t = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let policy = Policy::load(&t)?;
     let count: i64 = t.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
     let cursor = t
         .query_row(
-            "SELECT event_count,policy FROM inbox_cursor WHERE id=1",
+            "SELECT event_count,policy,classifier FROM inbox_cursor WHERE id=1",
             [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
         )
         .optional()?;
-    if cursor.is_some_and(|(seen, id)| seen == count && id == policy.id()) {
+    if cursor.is_some_and(|(seen, id, classifier)| {
+        seen == count && id == policy.id() && classifier == model.classifier_id()
+    }) {
         return Ok(0);
     }
 
@@ -41,7 +77,7 @@ pub fn sync(c: &mut Connection) -> Result<usize> {
             Kind::AgentTester => "agent-tester",
         };
         let state = key
-            .decision(&Baseline, evidence.ids.len())
+            .decision(model, evidence.ids.len())
             .map_or("investigate", |decision| decision.queue());
         let id = issue_id(kind, &key.area, &key.code);
         changed += t.execute(
@@ -77,8 +113,8 @@ pub fn sync(c: &mut Connection) -> Result<usize> {
         }
     }
     t.execute(
-        "INSERT OR REPLACE INTO inbox_cursor VALUES (1,?,?)",
-        params![count, policy.id()],
+        "INSERT OR REPLACE INTO inbox_cursor (id,event_count,policy,classifier) VALUES (1,?,?,?)",
+        params![count, policy.id(), model.classifier_id()],
     )?;
     t.commit()?;
     Ok(changed)
@@ -144,6 +180,177 @@ mod tests {
         core::transition(&mut db, false, false)?;
         assert_eq!(sync(&mut db)?, 2);
         assert_eq!(issues(&db, "", 100)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn existing_cursor_without_classifier_is_migrated() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("old.sqlite3");
+        {
+            let db = core::db(&path)?;
+            db.execute_batch(
+                "DROP TABLE inbox_cursor;
+                 CREATE TABLE inbox_cursor (id INTEGER PRIMARY KEY CHECK(id=1),event_count INTEGER NOT NULL,policy TEXT NOT NULL);
+                 INSERT INTO inbox_cursor VALUES (1,0,'exact-v1');",
+            )?;
+        }
+        let db = core::db(&path)?;
+        let has_classifier: i64 = db.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('inbox_cursor') WHERE name='classifier'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(has_classifier, 1);
+        let classifier: String =
+            db.query_row("SELECT classifier FROM inbox_cursor WHERE id=1", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(classifier, "abstaining-baseline-v1");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    struct FakeModel {
+        _dir: tempfile::TempDir,
+        config: std::path::PathBuf,
+        worker: std::path::PathBuf,
+        signals: std::path::PathBuf,
+        calls: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl FakeModel {
+        fn new(reply: &str) -> Result<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir()?;
+            let calls = dir.path().join("calls.log");
+            let worker = dir.path().join("worker.py");
+            let reply = serde_json::to_string(reply)?;
+            let calls_path = serde_json::to_string(&calls.to_string_lossy())?;
+            let script = format!(
+                "#!/usr/bin/python3\nimport sys\nsys.stdin.read()\nwith open({calls_path}, 'a', encoding='utf-8') as f:\n    f.write('call\\n')\nprint({reply})\n"
+            );
+            std::fs::write(&worker, script)?;
+            std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700))?;
+            let config = dir.path().join("model.json");
+            std::fs::write(
+                &config,
+                r#"{"url":"http://127.0.0.1:1/systemone","model":"fake"}"#,
+            )?;
+            let signals = dir.path().join("signals.toml");
+            std::fs::write(
+                &signals,
+                r#"[[signal]]
+area = "checkout"
+code = "request-timeout"
+symptom = "request-timeout"
+detail = "Checkout request times out before payment confirmation."
+"#,
+            )?;
+            Ok(Self {
+                _dir: dir,
+                config,
+                worker,
+                signals,
+                calls,
+            })
+        }
+
+        fn remote(&self) -> Result<core::RemoteTriage> {
+            core::RemoteTriage::new(&self.worker, &self.config, &self.signals)
+        }
+
+        fn calls(&self) -> usize {
+            std::fs::read_to_string(&self.calls)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        }
+    }
+
+    #[cfg(unix)]
+    const HUMAN_CHECKOUT: &str =
+        r#"{"event_id":"one","source":"human","area":"checkout","code":"request-timeout"}"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_triage_moves_issue_queue_to_prioritized_backlog() -> Result<()> {
+        let fake = FakeModel::new(
+            r#"{"source":"model","difficulty":"small","threat":"low","importance":"high"}"#,
+        )?;
+        let model = fake.remote()?;
+        let mut db = core::db(Path::new(":memory:"))?;
+        core::collect(&mut db, HUMAN_CHECKOUT.as_bytes())?;
+        assert_eq!(sync_with_model(&mut db, &model)?, 1);
+        assert_eq!(issues(&db, "", 1)?[0]["state"], "prioritized-backlog");
+        assert_eq!(fake.calls(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classifier_switch_resyncs_without_new_events() -> Result<()> {
+        let fake = FakeModel::new(
+            r#"{"source":"model","difficulty":"small","threat":"low","importance":"high"}"#,
+        )?;
+        let model = fake.remote()?;
+        let mut db = core::db(Path::new(":memory:"))?;
+        core::collect(&mut db, HUMAN_CHECKOUT.as_bytes())?;
+        assert_eq!(sync(&mut db)?, 1);
+        assert_eq!(issues(&db, "", 1)?[0]["state"], "needs-triage");
+        assert_eq!(sync_with_model(&mut db, &model)?, 1);
+        assert_eq!(issues(&db, "", 1)?[0]["state"], "prioritized-backlog");
+        assert_eq!(sync_with_model(&mut db, &model)?, 0);
+        let classifier: String =
+            db.query_row("SELECT classifier FROM inbox_cursor WHERE id=1", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(classifier, "issue-triage-systemone-v1");
+        assert_eq!(fake.calls(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unknown_model_reply_keeps_issue_in_triage() -> Result<()> {
+        let fake = FakeModel::new(
+            r#"{"source":"model","difficulty":"unknown","threat":"unknown","importance":"unknown"}"#,
+        )?;
+        let model = fake.remote()?;
+        let mut db = core::db(Path::new(":memory:"))?;
+        core::collect(&mut db, HUMAN_CHECKOUT.as_bytes())?;
+        assert_eq!(sync_with_model(&mut db, &model)?, 1);
+        assert_eq!(issues(&db, "", 1)?[0]["state"], "needs-triage");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_remote_decisions_are_cached_within_a_recurrence_bucket() -> Result<()> {
+        let fake = FakeModel::new(
+            r#"{"source":"model","difficulty":"small","threat":"low","importance":"high"}"#,
+        )?;
+        let model = fake.remote()?;
+        let mut db = core::db(Path::new(":memory:"))?;
+        let two = concat!(
+            r#"{"event_id":"a","source":"human","area":"checkout","code":"request-timeout"}"#,
+            "\n",
+            r#"{"event_id":"b","source":"human","area":"checkout","code":"request-timeout"}"#
+        );
+        core::collect(&mut db, two.as_bytes())?;
+        assert_eq!(sync_with_model(&mut db, &model)?, 1);
+        assert_eq!(issues(&db, "", 1)?[0]["state"], "prioritized-backlog");
+        assert_eq!(fake.calls(), 1);
+        // A third event stays in the `several` bucket and reuses the cached decision.
+        core::collect(
+            &mut db,
+            br#"{"event_id":"c","source":"human","area":"checkout","code":"request-timeout"}"#
+                .as_slice(),
+        )?;
+        assert_eq!(sync_with_model(&mut db, &model)?, 1);
+        assert_eq!(issues(&db, "", 1)?[0]["state"], "prioritized-backlog");
+        assert_eq!(issues(&db, "", 1)?[0]["evidence"], 3);
+        assert_eq!(fake.calls(), 1);
         Ok(())
     }
 }

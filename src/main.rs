@@ -161,6 +161,13 @@ enum Action {
         poll_seconds: u64,
         #[arg(long, default_value_t = 0)]
         dream_interval: u64,
+        /// Operator-owned System One connection settings for inbox triage.
+        #[arg(long, requires_all = ["decision_worker", "decision_signal_map"])]
+        decision_config: Option<PathBuf>,
+        #[arg(long, requires = "decision_config")]
+        decision_worker: Option<PathBuf>,
+        #[arg(long, requires = "decision_config")]
+        decision_signal_map: Option<PathBuf>,
     },
     Dashboard {
         #[arg(long, default_value_t = 8787)]
@@ -375,8 +382,18 @@ fn run(cli: Cli) -> Result<Option<Value>> {
             runs,
             poll_seconds,
             dream_interval,
+            decision_config,
+            decision_worker,
+            decision_signal_map,
         } => {
-            runtime::serve(&mut open()?, &runs, poll_seconds, dream_interval)?;
+            let model = match (decision_config, decision_worker, decision_signal_map) {
+                (Some(config), Some(worker), Some(signals)) => {
+                    Some(core::RemoteTriage::new(&worker, &config, &signals)?)
+                }
+                _ => None,
+            };
+            let model = model.as_ref().map(|m| m as &dyn core::DecisionModel);
+            runtime::serve(&mut open()?, &runs, poll_seconds, dream_interval, model)?;
             return Ok(None);
         }
 

@@ -19,7 +19,7 @@ pub enum Level {
     Unknown,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Decision {
     pub difficulty: Difficulty,
     pub threat: Level,
@@ -30,6 +30,9 @@ pub struct Decision {
 
 pub trait DecisionModel {
     fn classify(&self, area: &str, code: &str, count: usize) -> Decision;
+    fn classifier_id(&self) -> &str {
+        "abstaining-baseline-v1"
+    }
 }
 
 pub struct Baseline;

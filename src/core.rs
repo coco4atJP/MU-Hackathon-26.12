@@ -19,9 +19,9 @@ pub mod work_orders;
 pub use decision::{
     Baseline, Decision, DecisionModel, Difficulty, Level, MergeCheck, ReleaseCheck,
 };
-pub use decision_remote::{AdvisoryTriage, JsonDecisionPort};
+pub use decision_remote::{AdvisoryTriage, JsonDecisionPort, RemoteTriage};
 pub use events::{Event, bounded_line, collect, put, read_json};
-pub use inbox::{issues, sync};
+pub use inbox::{issues, sync, sync_with_model};
 pub use rsi::{dream, evaluate, transition};
 pub use triage::{report, report_with_model};
 
@@ -56,6 +56,7 @@ pub fn db(path: &Path) -> Result<Connection> {
         }
         t.commit()?;
     }
+    inbox::ensure_cursor_classifier(&c)?;
     Ok(c)
 }
 

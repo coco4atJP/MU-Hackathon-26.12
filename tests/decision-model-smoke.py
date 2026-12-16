@@ -1,4 +1,4 @@
-"""Exercise advisory classification from the real inbox CLI with synthetic signals."""
+"""Exercise System One triage from the real inbox CLI and serve loop with synthetic signals."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -14,29 +14,65 @@ FACTORY = Path(sys.argv[1]).resolve()
 WORKER = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else ROOT / "workers" / "issue_decision_model.py"
 CALLS = []
 MODE = "normal"
+DETAIL = "Editor write requests time out before confirmation."
+QUESTION_SPEC = {
+    "difficulty": {"type": "choice", "options": ["small", "medium", "large", "unknown"]},
+    "threat": {"type": "choice", "options": ["low", "medium", "high", "unknown"]},
+    "importance": {"type": "choice", "options": ["low", "medium", "high", "unknown"]},
+}
+
+
+def answers(confidence=0.9):
+    return {
+        "difficulty": {
+            "choice": "small", "confidence": confidence,
+            "probabilities": {"small": 0.9, "medium": 0.05, "large": 0.01, "unknown": 0.04},
+        },
+        "threat": {
+            "choice": "low", "confidence": confidence,
+            "probabilities": {"low": 0.9, "medium": 0.05, "high": 0.01, "unknown": 0.04},
+        },
+        "importance": {
+            "choice": "high", "confidence": confidence,
+            "probabilities": {"low": 0.01, "medium": 0.04, "high": 0.9, "unknown": 0.05},
+        },
+    }
 
 
 class Endpoint(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        messages = request["messages"]
-        CALLS.append((self.path, request, json.loads(messages[-1]["content"])))
-        message = {"content": '{"difficulty":"small","threat":"low","importance":"high"}'}
-        if MODE == "tool":
-            message["tool_calls"] = [{"id": "ignore-me"}]
-        elif MODE == "bad":
-            message["content"] = '{"difficulty":"extra","threat":"low","importance":"high"}'
-        elif MODE == "duplicate":
-            message["content"] = '{"difficulty":"small","threat":"low","threat":"high","importance":"high"}'
-        elif MODE == "authority":
-            message["content"] = '{"difficulty":"small","threat":"low","importance":"high","authorize":true}'
-        elif MODE == "failure":
+        CALLS.append({
+            "path": self.path,
+            "api_key": self.headers.get("x-goog-api-key"),
+            "authorization": self.headers.get("Authorization"),
+            "request": request,
+        })
+        if MODE == "failure":
             self.send_error(503)
             return
-        elif MODE == "timeout":
+        if MODE == "timeout":
             time.sleep(6)
             return
-        body = json.dumps({"choices": [{"finish_reason": "stop", "message": message}]}).encode()
+        if MODE == "duplicate":
+            body = (b'{"answers":{"difficulty":{"choice":"small"},'
+                    b'"threat":{"choice":"low"},"threat":{"choice":"high"},'
+                    b'"importance":{"choice":"high"}}}')
+        elif MODE == "authority":
+            body = json.dumps({"answers": answers(), "authorize": True}).encode()
+        elif MODE == "top_level":
+            body = json.dumps({
+                "difficulty": {"choice": "small"},
+                "threat": {"choice": "low", "confidence": 0.5},
+                "importance": {"choice": "high", "confidence": 1.0},
+            }).encode()
+        else:
+            payload = answers(confidence=0.4 if MODE == "confidence" else 0.9)
+            if MODE == "bad":
+                payload["difficulty"]["choice"] = "extra"
+            elif MODE == "shape":
+                payload["importance"]["confidence"] = 1.5
+            body = json.dumps({"answers": payload}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -60,12 +96,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server, tempfile.Tempora
     threading.Thread(target=server.serve_forever, daemon=True).start()
     temp = Path(directory)
     db = temp / "factory.sqlite3"
+    key = temp / "api-key"
+    key.touch(mode=0o600)
+    key.write_text("fixture-key\n")
     cfg = temp / "model.json"
     cfg.write_text(json.dumps({
-        "url": f"http://127.0.0.1:{server.server_port}/v1/chat/completions", "model": "decision-test"
+        "provider": "gemini", "url": f"http://127.0.0.1:{server.server_port}/v1beta/decisions",
+        "model": "decision-test", "auth": "x-goog-api-key", "key_file": "api-key",
     }))
     catalog = temp / "signals.toml"
-    catalog.write_text('[[signal]]\narea="internal-editor"\ncode="write-timeout"\nsymptom="request-timeout"\n')
+    catalog.write_text(
+        '[[signal]]\narea="internal-editor"\ncode="write-timeout"\n'
+        f'symptom="request-timeout"\ndetail="{DETAIL}"\n')
     events = [
         {"event_id": "private-receipt-a", "source": "human", "area": "internal-editor", "code": "write-timeout"},
         {"event_id": "private-receipt-b", "source": "human", "area": "internal-editor", "code": "write-timeout"},
@@ -95,23 +137,59 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server, tempfile.Tempora
     advised = named(actual, "write-timeout")
     assert advised["state"] == "needs-triage"
     assert advised["advisory"]["suggested_queue"] == "prioritized-backlog"
-    assert advised["advisory"]["decision"]["classifier"] == "issue-triage-model-v1"
+    assert advised["advisory"]["decision"]["classifier"] == "issue-triage-systemone-v1"
     assert "advisory" not in named(actual, "unknown-code")
-    (path, upstream, input_fields), = CALLS
-    assert path == "/v1/chat/completions" and upstream["model"] == "decision-test"
-    assert upstream["stream"] is False and "tools" not in upstream
-    assert input_fields == {"symptom": "request-timeout", "recurrence": "several"}
-    assert all(s not in repr(upstream) for s in ("private-receipt", "internal-editor", "write-timeout", "unknown-code"))
+    call, = CALLS
+    upstream = call["request"]
+    assert call["path"] == "/v1beta/decisions"
+    assert call["api_key"] == "fixture-key" and call["authorization"] is None
+    assert upstream["model"] == "decision-test"
+    assert upstream["questions"] == QUESTION_SPEC
+    assert upstream["state"] == {
+        "area": "internal-editor", "code": "write-timeout", "symptom": "request-timeout",
+        "detail": DETAIL, "recurrence": "several", "count": 2,
+    }
+    assert "private-receipt" not in repr(upstream)
+    assert "unknown-code" not in repr(upstream)
     # Hold a SQLite write lock while a slow decision runs. The explicit CLI never
     # acquires its own writable transaction or updates issue/authorization state.
     with sqlite3.connect(db) as blocker:
         blocker.execute("BEGIN IMMEDIATE")
-        for MODE in ("bad", "tool", "duplicate", "authority", "failure", "timeout"):
+        for MODE in ("bad", "shape", "duplicate", "authority", "failure", "timeout"):
             fallback = named(invoke(db, *opt_in), "write-timeout")["advisory"]
             assert fallback["suggested_queue"] == "needs-triage", MODE
             assert fallback["decision"]["classifier"] == "issue-triage-abstained-v1", MODE
             assert all(fallback["decision"][k] == "unknown" for k in ("difficulty", "threat", "importance")), MODE
         blocker.rollback()
+    MODE = "confidence"
+    low = named(invoke(db, *opt_in), "write-timeout")["advisory"]
+    assert low["suggested_queue"] == "needs-triage"
+    assert low["decision"]["classifier"] == "issue-triage-systemone-v1"
+    assert all(low["decision"][k] == "unknown" for k in ("difficulty", "threat", "importance"))
+    MODE = "top_level"
+    top = named(invoke(db, *opt_in), "write-timeout")["advisory"]
+    assert top["suggested_queue"] == "prioritized-backlog"
+    assert top["decision"]["classifier"] == "issue-triage-systemone-v1"
+    MODE = "normal"
     assert invoke(db, "issues") == baseline
-    print("advisory inbox, closed payload, timeout/rejection fallback, unchanged persistent queue passed")
+    # serve constructs RemoteTriage once and persists the System One queue.
+    before_serve = len(CALLS)
+    with subprocess.Popen([
+        FACTORY, "--db", db, "serve", "--runs", runs, "--poll-seconds", "1",
+        "--decision-config", cfg, "--decision-worker", WORKER, "--decision-signal-map", catalog,
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as service:
+        try:
+            for _ in range(200):
+                page = invoke(db, "issues")
+                if named(page, "write-timeout")["state"] == "prioritized-backlog":
+                    break
+                time.sleep(0.05)
+            assert named(page, "write-timeout")["state"] == "prioritized-backlog"
+            assert named(page, "unknown-code")["state"] == "needs-triage"
+        finally:
+            service.terminate()
+            service.wait(timeout=5)
+    assert len(CALLS) == before_serve + 1
+    assert named(invoke(db, "issues"), "write-timeout")["state"] == "prioritized-backlog"
+    print("System One advisory inbox, serve wiring, closed payload, confidence fallback passed")
     server.shutdown()
