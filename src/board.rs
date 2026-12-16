@@ -161,7 +161,7 @@ pub fn read(
     Ok(out)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ProcessingReport {
     pub run: String,
     pub started_at: String,

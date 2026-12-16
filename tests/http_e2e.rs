@@ -234,7 +234,9 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
     assert!(html.contains("run-demo"));
     assert!(!html.contains("学んだルール"));
     assert!(!html.contains("synthetic-private-rule"));
-    assert!(visible.get("processing_report").is_none());
+    assert_eq!(visible["processing_report"]["run"], "run-demo");
+    assert_eq!(visible["processing_report"]["event_total"], 1);
+    assert!(!visible.to_string().contains("synthetic-private-rule"));
     assert_eq!(visible["policy"], "exact-v1");
     assert_eq!(visible["feedback_total"], 1);
     assert_eq!(
@@ -318,7 +320,13 @@ fn assert_proxy_dashboard(db: &Path, oidc: bool) {
     assert_eq!(code, 200);
     let status: Value = serde_json::from_str(&status).unwrap();
     assert_eq!(status["feedback_total"], 1);
-    for name in ["issue_items", "events", "feedback_ports", "next"] {
+    for name in [
+        "issue_items",
+        "events",
+        "feedback_ports",
+        "next",
+        "processing_report",
+    ] {
         assert!(status.get(name).is_none());
     }
     let (code, html) = get("/", host, &authorized).unwrap();
