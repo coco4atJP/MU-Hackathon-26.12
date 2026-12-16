@@ -20,6 +20,19 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     Demo,
+    /// Run the feedback, verification, delivery and self-improvement loop.
+    Cycle {
+        #[arg(long)]
+        require_watch: bool,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        once: bool,
+        #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        poll_seconds: u64,
+    },
+    /// Read the latest local cycle, pending approvals and recent outcomes.
+    CycleStatus,
     /// Run a disposable, network-free sample from report to verified local merge.
     SwarmDemo {
         /// Exercise automatic release as a tag in the disposable sample only.
@@ -233,6 +246,16 @@ fn run(cli: Cli) -> Result<Option<Value>> {
     let open = || core::db(&cli.db);
     let checked = match cli.command {
         Action::Demo => core::demo()?,
+        Action::Cycle {
+            require_watch,
+            config,
+            once,
+            poll_seconds,
+        } => {
+            return core::cycle::run(&cli.db, &config, once, poll_seconds, require_watch);
+        }
+        Action::CycleStatus => core::cycle::status(&cli.db)?,
+
         Action::SwarmDemo {
             auto_release,
             policy,

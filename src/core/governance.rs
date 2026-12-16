@@ -110,7 +110,7 @@ impl Gate {
     }
 }
 
-fn valid_path(path: &str) -> bool {
+pub fn valid_path(path: &str) -> bool {
     !path.contains(['\\', ':'])
         && !path.chars().any(char::is_control)
         && path.split('/').all(|segment| {
@@ -123,7 +123,7 @@ fn valid_path(path: &str) -> bool {
 
 /// Minimum control-plane perimeter, independent of the model's grade.
 /// Product owners add nonstandard paths in their protected configuration.
-fn control_path(path: &str) -> bool {
+pub fn control_path(path: &str) -> bool {
     let lowercase = path.to_ascii_lowercase();
     if lowercase == "runtime/pi" || lowercase.starts_with("runtime/pi/") {
         return true;
@@ -154,6 +154,10 @@ fn control_path(path: &str) -> bool {
                 | "dashboard.rs"
                 | "tester"
                 | "work_orders.rs"
+                | "cycle"
+                | "cycle.rs"
+                | "delivery.rs"
+                | "authority.rs"
                 | "pilot.rs"
                 | "pilot_worker.rs"
                 | "model_worker.rs"

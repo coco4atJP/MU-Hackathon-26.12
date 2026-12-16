@@ -1,6 +1,8 @@
 //! Public Factory API. Keep the CLI, adapters and daemon independent of module layout.
+pub mod cycle;
 mod decision;
 mod decision_remote;
+pub mod delivery;
 mod events;
 pub mod governance;
 mod inbox;

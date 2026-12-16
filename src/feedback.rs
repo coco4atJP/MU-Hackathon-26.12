@@ -120,7 +120,7 @@ fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn bind_product(t: &Connection, name: &str) -> Result<()> {
+pub(crate) fn bind_product(t: &Connection, name: &str) -> Result<()> {
     t.execute("INSERT OR IGNORE INTO feedback_product VALUES(1,?)", [name])?;
     let product: String = t.query_row("SELECT name FROM feedback_product WHERE id=1", [], |r| {
         r.get(0)

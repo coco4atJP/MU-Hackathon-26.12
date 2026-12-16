@@ -118,6 +118,64 @@ input {
   border-right: 3px solid var(--ink);
 }
 
+/* Latest record from the local controller, outside the simulated lab. */
+#cycle-status:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  border-top: 2px solid var(--ink);
+  background: var(--paper);
+  padding: 9px 14px;
+}
+.cycle-head {
+  display: flex;
+  flex: 0 0 192px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+}
+.cycle-head h2 {
+  font-size: 1rem;
+  font-weight: 900;
+}
+#cycle-state {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--chalk);
+  font-size: .83rem;
+}
+[data-state="running"] #cycle-state { background: var(--lime); }
+[data-state="paused"] #cycle-state { background: var(--yellow); }
+[data-state="blocked"] #cycle-state,
+[data-state="error"] #cycle-state { background: #ffd3c4; color: #932400; }
+#cycle-at {
+  flex-basis: 100%;
+  color: var(--ink-soft);
+  font: .8rem var(--font-mono);
+}
+#cycle-status dl {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 1.8fr 1.2fr repeat(4, 1fr);
+  margin: 0;
+}
+#cycle-status dl > div {
+  min-width: 0;
+  padding-inline: 6px;
+  border-left: 1px solid #d3d6d9;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+#cycle-status dt { color: var(--ink-soft); font-size: .84rem; font-weight: 700; }
+#cycle-status dd { margin: 0; font: 800 1.2rem var(--font-mono); }
+#cycle-status [data-cycle="feedback_version"] { color: var(--cobalt); }
+@media (max-width: 670px) {
+  #cycle-status:not([hidden]) { display: grid; gap: 8px; }
+  #cycle-status dl { grid-template-columns: 1.6fr 1fr 1fr; row-gap: 7px; }
+  #cycle-status dl > div:nth-child(3n+1) { border: none; }
+}
+
 /* Integrated Top Strip */
 .top-strip {
   background: var(--paper);

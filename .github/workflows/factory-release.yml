@@ -47,7 +47,12 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           mkdir -p bundle package/deploy package/docs package/workers package/scripts package/runtime/pi package/fixtures
-          install -m 0755 target/release/factory package/factory
+          install -m 0755 target/release/factory target/release/factory-monitor package/
+          install -m 0755 workers/monitor_decision_model.py workers/strategy_model.py workers/delivery_model.py package/workers/
+          install -m 0644 deploy/factory{-monitor,-cycle}.service package/deploy/
+          install -m 0644 docs/{cycle,delivery,delivery-model,monitor,strategy-model,closed-loop-demo}.md package/docs/
+          mkdir -p package/examples/closed-loop
+          install -m 0644 examples/closed-loop/*.py package/examples/closed-loop/
           install -m 0755 workers/basket_solver.py workers/basket_chat_model.py workers/basket_swarm_model.py workers/issue_decision_model.py package/workers/
           install -m 0644 workers/model_http.py package/workers/
           install -m 0644 deploy/factory{,-dashboard,-dashboard-proxy,-pilot}.service package/deploy/
@@ -58,6 +63,7 @@ jobs:
           tar -C package --sort=name --mtime="@$(git show -s --format=%ct)" --owner=0 --group=0 --numeric-owner -cf - . | gzip -n > bundle/factory-linux-x86_64.tar.gz
           mkdir extracted
           tar -xzf bundle/factory-linux-x86_64.tar.gz -C extracted
+          python3 extracted/examples/closed-loop/demo.py --factory "$PWD/extracted/factory"
           bash tests/pilot-service-smoke.sh "$PWD/extracted/factory" "$PWD/extracted/workers/basket_solver.py"
           python3 tests/decision-model-smoke.py "$PWD/extracted/factory" "$PWD/extracted/workers/issue_decision_model.py"
           sha256sum bundle/factory-linux-x86_64.tar.gz | awk '{print "digest="$1}' >> "$GITHUB_OUTPUT"

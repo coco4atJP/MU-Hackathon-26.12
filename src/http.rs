@@ -20,7 +20,10 @@ fn reply(request: Request, status: u16, kind: &str, body: String) {
     reply_with_policy(request, status, kind, body, CSP);
 }
 fn reply_with_policy(request: Request, status: u16, kind: &str, body: String, policy: &str) {
-    let mut response = Response::from_string(body).with_status_code(status);
+    // Body is fully buffered. Send its exact byte length, including large UTF-8 pages.
+    let mut response = Response::from_string(body)
+        .with_status_code(status)
+        .with_chunked_threshold(usize::MAX);
     for (name, value) in [
         ("Content-Type", format!("{kind}; charset=utf-8")),
         ("Cache-Control", "no-store".into()),
@@ -152,6 +155,45 @@ pub fn product(path: &Path, port: u16, manifest_path: Option<&Path>) -> Result<(
     Ok(())
 }
 type Counts = std::collections::BTreeMap<String, i64>;
+
+// Re-serialize an allowlisted projection, never the raw controller record.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CycleState {
+    Running,
+    Paused,
+    Idle,
+    Blocked,
+    Error,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct CycleStatus {
+    at: u64,
+    state: CycleState,
+    feedback_version: u64,
+    swarm_version: u64,
+    findings: u64,
+    merges: u64,
+    attempts: u64,
+    pending: u64,
+}
+
+fn cycle_status(c: &Connection) -> Result<Option<CycleStatus>> {
+    if !c.table_exists(None, "cycle_status")? {
+        return Ok(None);
+    }
+    let raw: Option<String> = c
+        .query_row(
+            "SELECT summary FROM cycle_status WHERE id=1 AND typeof(summary)='text'
+             AND length(CAST(summary AS BLOB)) <= 4096",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
 fn counts(c: &Connection, sql: &str) -> Result<Counts> {
     let mut q = c.prepare(sql)?;
     Ok(
@@ -250,6 +292,9 @@ fn snapshot_with_report(
     }
     if lan {
         return Ok((s, None));
+    }
+    if let Some(cycle) = cycle_status(&t)? {
+        s["cycle"] = json!(cycle);
     }
     let port_counts = counts(
         &t,

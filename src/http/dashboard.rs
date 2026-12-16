@@ -1015,6 +1015,45 @@ fn render_right_rail(
     out.push_str("</aside>");
 }
 
+fn render_cycle(out: &mut String, cycle: &Value) {
+    // Keep a hidden mount point for factories started after the dashboard.
+    let state = cycle["state"].as_str().unwrap_or("");
+    let label = match state {
+        "running" => "実行中",
+        "idle" => "待機中",
+        "paused" => "一時停止",
+        "blocked" => "採用見送り",
+        "error" => "エラー",
+        _ => "",
+    };
+    let hidden = if label.is_empty() { " hidden" } else { "" };
+    let _ = write!(
+        out,
+        r#"<section id="cycle-status" data-state="{}" aria-label="改善サイクルの最新記録"{hidden}>
+  <div class="cycle-head"><h2>改善サイクル</h2><strong id="cycle-state" role="status">{label}</strong>
+  <time id="cycle-at">最終記録 {}</time></div><dl>"#,
+        escape(state),
+        fmt_time_full(&cycle["at"]),
+    );
+    for (key, title) in [
+        ("feedback_version", "フィードバック版"),
+        ("swarm_version", "Swarm版"),
+        ("findings", "発見"),
+        ("attempts", "試行"),
+        ("merges", "マージ"),
+        ("pending", "未完了"),
+    ] {
+        let value = cycle[key]
+            .as_u64()
+            .map_or_else(String::new, |n| n.to_string());
+        let _ = write!(
+            out,
+            r#"<div><dt>{title}</dt><dd data-cycle="{key}">{value}</dd></div>"#
+        );
+    }
+    out.push_str("</dl></section>");
+}
+
 fn render(
     s: &Value,
     report: Option<&board::ProcessingReport>,
@@ -1075,6 +1114,9 @@ fn render(
     );
 
     render_kinetic_flow_svg(&mut out, s, replay, lan);
+    if !lan {
+        render_cycle(&mut out, &s["cycle"]);
+    }
     out.push_str("</div>");
 
     render_right_rail(&mut out, s, report, replay, lan, after);
@@ -1181,6 +1223,48 @@ mod tests {
         assert!(!shown.contains("承認操作可"));
         assert!(!shown.contains("open-approval-btn"));
         assert_eq!(snapshot_for(&path, "", true)?["policy"], core::BASE);
+        Ok(())
+    }
+
+    #[test]
+    fn cycle_summary_is_filtered_optional_and_local_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let c = core::db(&path)?;
+        let snapshot = || snapshot_with_report(&path, "", false, true).map(|pair| pair.0);
+        assert!(snapshot()?.get("cycle").is_none());
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cycle_status(id INTEGER PRIMARY KEY, summary TEXT NOT NULL)",
+        )?;
+        let save = |v: &Value| {
+            c.execute(
+                "INSERT OR REPLACE INTO cycle_status VALUES(1,?)",
+                [v.to_string()],
+            )
+        };
+        let mut cycle = json!({
+            "at": 1767225600, "state": "running", "feedback_version": 3, "swarm_version": 2,
+            "findings": 10, "attempts": 8, "merges": 4, "pending": 1, "note": "private-mark"
+        });
+        save(&cycle)?;
+        let state = snapshot()?;
+        assert_eq!(state["cycle"]["merges"], 4);
+        assert!(state["cycle"].get("note").is_none());
+        let replay = core::demo()?;
+        let html = render(&state, None, &replay, false, "");
+        assert!(html.contains("最終記録 2026-01-01 00:00:00Z"));
+        assert!(html.contains(r#"data-cycle="merges">4</dd>"#));
+        assert!(!html.contains("private-mark"));
+        let proxy = snapshot_for(&path, "", true)?;
+        assert!(proxy.get("cycle").is_none());
+        assert!(!render(&proxy, None, &replay, true, "").contains("改善サイクル"));
+        cycle["state"] = json!("unrecognized");
+        save(&cycle)?;
+        assert!(snapshot()?.get("cycle").is_none());
+        cycle["state"] = json!("blocked");
+        cycle["merges"] = json!(-1);
+        save(&cycle)?;
+        assert!(snapshot()?.get("cycle").is_none());
         Ok(())
     }
 

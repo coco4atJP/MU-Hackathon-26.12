@@ -326,6 +326,7 @@ fn assert_proxy_dashboard(db: &Path, oidc: bool) {
         "feedback_ports",
         "next",
         "processing_report",
+        "cycle",
     ] {
         assert!(status.get(name).is_none());
     }

@@ -52,3 +52,11 @@ jobs:
         run: python3 tests/release-workflow-smoke.py
       - name: Verify existing product integration
         run: node tests/observation-smoke.mjs
+      - name: Verify independent monitoring, learning, delivery and recurrence
+        run: |
+          python3 tests/monitor-smoke.py "$PWD/target/debug/factory-monitor"
+          python3 tests/delivery-model-smoke.py
+          python3 tests/strategy-model-smoke.py
+          python3 tests/strategy-cycle-smoke.py "$PWD/target/debug/factory"
+          python3 tests/cycle-smoke.py
+          python3 examples/closed-loop/demo.py

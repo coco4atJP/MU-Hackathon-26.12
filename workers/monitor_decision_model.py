@@ -1,0 +1,69 @@
+#!/usr/bin/python3
+"""Aggregate-only monitor advice. The Rust gate decides scope and authorization."""
+import json
+import sys
+
+from issue_decision_model import parse_answer
+from model_http import config, decode, fetch_json, read_bounded
+
+FIELDS = {"fixed", "regressions", "attempts", "path_count"}
+CHOICES = {
+    "clear": "No additional risk is apparent from these counts.",
+    "review": "The change appears broad, required many attempts, or evidence is uncertain.",
+    "block": "The evidence shows a regression or an unsafe pattern.",
+}
+QUESTION = {
+    "decision": {
+        "type": "choice",
+        "instructions": "Assess a verified Factory candidate for extra intervention. "
+                        "You cannot approve a change. Use review when in doubt.",
+        "criteria": CHOICES,
+    }
+}
+
+
+def payload(request, model, provider):
+    if not isinstance(request, dict) or set(request) != FIELDS | {"role", "target"}:
+        raise ValueError("invalid request shape")
+    if request["role"] != "monitor-v1" or request["target"] not in ("feedback", "swarm", "product"):
+        raise ValueError("invalid monitor target")
+    if any(type(request[k]) is not int or not 0 <= request[k] < 2**32 for k in FIELDS):
+        raise ValueError("invalid evidence count")
+    if provider == "gemini":
+        text = "\n".join(f"{key}: {value}" for key, value in request.items())
+        return {"model": model, "input": text, "questions": QUESTION}
+    if provider == "liquid":
+        return {"model": model, "state": request, "questions": QUESTION}
+    raise ValueError("specify a Decision provider")
+
+
+def parse(raw):
+    obj = decode(raw)
+    if not isinstance(obj, dict) or not set(obj) <= {"model", "answers", "usage"}:
+        raise ValueError("invalid response shape")
+    answers = obj["answers"]
+    if not isinstance(answers, dict) or set(answers) != {"decision"}:
+        raise ValueError("invalid answer keys")
+    answer = parse_answer(answers["decision"], CHOICES)
+    return {"decision": "review" if answer == "unknown" else answer}
+
+
+def main():
+    try:
+        url, headers, model, provider = config()
+        request = payload(decode(read_bounded(sys.stdin.buffer, 4096)), model, provider)
+    except (ValueError, OSError, KeyError, TypeError):
+        return 20
+    try:
+        raw = fetch_json(url, headers, request, timeout=4)
+    except (ValueError, OSError, KeyError, TypeError):
+        return 21
+    try:
+        print(json.dumps(parse(raw), separators=(",", ":")))
+    except (ValueError, KeyError, TypeError):
+        return 22
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

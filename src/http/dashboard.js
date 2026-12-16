@@ -498,6 +498,25 @@
     }
   }
 
+  function renderCycle(cycle) {
+    const strip = $("cycle-status");
+    if (!strip) return;
+    const labels = {
+      running: "実行中", idle: "待機中", paused: "一時停止", blocked: "採用見送り", error: "エラー",
+    };
+    if (!cycle || !Object.hasOwn(labels, cycle.state)) {
+      strip.hidden = true;
+      return;
+    }
+    strip.dataset.state = cycle.state;
+    $("cycle-state").textContent = labels[cycle.state];
+    $("cycle-at").textContent = `最終記録 ${formatUtcFull(cycle.at)}`;
+    for (const field of strip.querySelectorAll("[data-cycle]")) {
+      field.textContent = String(cycle[field.dataset.cycle]);
+    }
+    strip.hidden = false;
+  }
+
   function applySnapshot(s) {
     const hb = s.heartbeat;
     const statusChip = $("health-rack");
@@ -572,6 +591,7 @@
     }
 
     if (!isLan) {
+      renderCycle(s.cycle);
       updateIntakeManifold(s.feedback_ports);
       updateBeltCapsules(s.issue_items);
       renderIssues(s.issue_items);
