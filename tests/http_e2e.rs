@@ -241,6 +241,21 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
         request(dash.1, "POST", "/api/status", None, "").unwrap().0,
         404
     );
+    assert!(html.contains("STATION INSPECTOR"));
+    assert!(html.contains("ローカル / 詳細 · 読み取り専用"));
+    assert!(html.contains(r#"<script src="/dashboard.js" defer>"#));
+    assert!(!html.contains("open-approval-btn"));
+    let (code, script) = request(dash.1, "GET", "/dashboard.js", None, "").unwrap();
+    assert_eq!(code, 200);
+    assert!(script.contains("applySnapshot"));
+    assert!(!script.contains("/api/approve/"));
+    for path in [
+        "/api/approve/policy",
+        "/api/approve/release",
+        "/dashboard.js",
+    ] {
+        assert_eq!(request(dash.1, "POST", path, None, "{}").unwrap().0, 404);
+    }
     assert_proxy_dashboard(&db, false);
     assert_proxy_dashboard(&db, true);
     drop(daemon);
@@ -282,7 +297,7 @@ fn assert_proxy_dashboard(db: &Path, oidc: bool) {
         send_request(proxy.1, "GET", path, host, headers, None, "")
     };
     assert_eq!(eventually(|| get("/", host, &[])).0, 403);
-    for path in ["/", "/api/status"] {
+    for path in ["/", "/api/status", "/dashboard.js"] {
         for denied in [
             vec![],
             vec![(expected, "bob@example.test")],
@@ -312,6 +327,15 @@ fn assert_proxy_dashboard(db: &Path, oidc: bool) {
     assert!(!html.contains("save-failed"));
     assert!(!html.contains("処理レポート"));
     assert!(!html.contains("run-demo"));
+    assert_eq!(get("/dashboard.js", host, &authorized).unwrap().0, 200);
+    for path in ["/api/approve/policy", "/api/approve/release"] {
+        assert_eq!(
+            send_request(proxy.1, "POST", path, host, &authorized, None, "{}")
+                .unwrap()
+                .0,
+            404
+        );
+    }
     assert_eq!(get("/?after=01", host, &authorized).unwrap().0, 400);
     assert_eq!(
         get("/tester-capture.mjs", host, &authorized).unwrap().0,
