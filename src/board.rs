@@ -161,6 +161,52 @@ pub fn read(
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessingReport {
+    pub run: String,
+    pub started_at: String,
+    pub event_total: usize,
+    pub event_counts: Vec<(String, usize)>,
+    pub last_event: String,
+    pub last_at: String,
+}
+
+pub(crate) fn last_imported_run_report(c: &Connection) -> Result<Option<ProcessingReport>> {
+    let Some((run, last_event, last_at)) = c
+        .query_row(
+            "SELECT run,event,at FROM swarm_board ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let (started_at, event_total) = c.query_row(
+        "SELECT COALESCE(
+            (SELECT at FROM swarm_board WHERE run=?1 AND event='run_start' ORDER BY seq LIMIT 1),
+            (SELECT at FROM swarm_board WHERE run=?1 ORDER BY seq LIMIT 1)
+         ), COUNT(*) FROM swarm_board WHERE run=?1",
+        [&run],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut q = c.prepare(
+        "SELECT event, COUNT(*) FROM swarm_board WHERE run=?1
+         GROUP BY event ORDER BY MIN(seq) LIMIT 12",
+    )?;
+    let event_counts = q
+        .query_map([&run], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(ProcessingReport {
+        run,
+        started_at,
+        event_total,
+        event_counts,
+        last_event,
+        last_at,
+    }))
+}
+
 pub fn plan(c: &mut Connection, harness: &Path, workspace: &Path, task: &str) -> Result<Value> {
     ensure!(
         harness.is_file() && harness.file_name().is_some_and(|n| n == "swarm-run.mjs"),

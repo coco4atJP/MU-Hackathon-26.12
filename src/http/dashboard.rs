@@ -69,7 +69,41 @@ fn fmt_time(v: &Value) -> String {
         .unwrap_or_else(|| "未記録".into())
 }
 
-fn render(s: &Value, replay: &Value, aggregate: bool, after: &str) -> String {
+fn render_processing_report(out: &mut String, report: Option<&board::ProcessingReport>) {
+    out.push_str(
+        "<section aria-labelledby=\"processing-report\" class=\"report\"><div class=\"sectionhead\"><h2 id=\"processing-report\">処理レポート</h2><span>最後に取り込んだ Run</span></div>",
+    );
+    let Some(report) = report else {
+        out.push_str("<p class=\"report-empty\">まだ処理記録がありません</p></section>");
+        return;
+    };
+    let _ = write!(
+        out,
+        "<dl class=\"report-grid\"><div><dt>Run ID</dt><dd><code>{}</code></dd></div>\
+         <div><dt>開始・初回記録</dt><dd><time>{}</time></dd></div>\
+         <div><dt>イベント総数</dt><dd><strong>{}</strong> 件</dd></div>\
+         <div><dt>最後に取り込んだイベント</dt><dd><code>{}</code> <time>{}</time></dd></div>\
+         <div class=\"report-wide\"><dt>イベント別件数</dt><dd><ul class=\"report-counts\">",
+        escape(&report.run),
+        escape(&report.started_at),
+        report.event_total,
+        escape(&report.last_event),
+        escape(&report.last_at),
+    );
+    for (event, count) in &report.event_counts {
+        let _ = write!(out, "<li><code>{}</code> {count}</li>", escape(event));
+    }
+    out.push_str("</ul></dd></div>");
+    out.push_str("</dl></section>");
+}
+
+fn render(
+    s: &Value,
+    report: Option<&board::ProcessingReport>,
+    replay: &Value,
+    aggregate: bool,
+    after: &str,
+) -> String {
     let esc = |v: &Value| escape(v.as_str().unwrap_or("—"));
     let n = |v: &Value| v.as_u64().unwrap_or(0);
     let count = |v: &Value| v.as_array().map_or(0, Vec::len);
@@ -137,6 +171,7 @@ fn render(s: &Value, replay: &Value, aggregate: bool, after: &str) -> String {
     if aggregate {
         out.push_str("<footer>集計ビューには報告内容・根拠ID・実行ログを表示しません。</footer>");
     } else {
+        render_processing_report(&mut out, report);
         out.push_str(
             "<section><div class=\"sectionhead\"><h2>窓口別の報告</h2></div><ul class=\"ports\">",
         );
@@ -227,12 +262,12 @@ pub fn dashboard(
         {
             reply(request, 400, "text/plain", "Invalid cursor".into());
         } else {
-            match snapshot_for(path, after, aggregate) {
-                Ok(state) if url == "/" => {
-                    let body = render(&state, &replay, aggregate, after);
+            match snapshot_with_report(path, after, aggregate, url == "/") {
+                Ok((state, report)) if url == "/" => {
+                    let body = render(&state, report.as_ref(), &replay, aggregate, after);
                     reply(request, 200, "text/html", body);
                 }
-                Ok(state) => reply(request, 200, "application/json", state.to_string()),
+                Ok((state, _)) => reply(request, 200, "application/json", state.to_string()),
                 Err(_) => reply(
                     request,
                     503,
@@ -278,12 +313,72 @@ mod tests {
             assert!(aggregate.get(key).is_none());
         }
         let replay = core::demo()?;
-        let shown = render(&aggregate, &replay, true, "");
+        let shown = render(&aggregate, None, &replay, true, "");
         assert!(shown.contains("固定の合成ケース"));
         assert!(shown.contains("2 件改善"));
         assert!(!shown.contains("demo-01"));
         assert!(!shown.contains("根拠イベント"));
+        assert!(!shown.contains("処理レポート"));
         assert_eq!(snapshot_for(&path, "", true)?["policy"], core::BASE);
+        Ok(())
+    }
+
+    #[test]
+    fn processing_report_shows_empty_message_when_board_has_no_records() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let _ = core::db(&path)?;
+        let (state, report) = snapshot_with_report(&path, "", false, true)?;
+        assert!(report.is_none());
+        let html = render(&state, report.as_ref(), &core::demo()?, false, "");
+        assert!(html.contains("処理レポート"));
+        assert!(html.contains("まだ処理記録がありません"));
+        assert!(!html.contains("学んだルール"));
+        assert!(html.contains("03　Swarm"));
+        Ok(())
+    }
+
+    #[test]
+    fn processing_report_selects_last_imported_run_without_details() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let feed = dir.path().join("events.jsonl");
+        let mut c = core::db(&path)?;
+        for (run, date, count) in [
+            ("run-newer", "2026-12-12", 1),
+            ("run-imported", "2026-12-10", 30),
+        ] {
+            let log = (0..count)
+                .map(|idx| {
+                    json!({
+                        "ts": format!("{date}T09:00:{idx:02}Z"),
+                        "event": if idx == 0 { "run_start" } else { "lane_done" },
+                        "learned_rule": "synthetic-private-rule"
+                    })
+                    .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&feed, format!("{log}\n"))?;
+            assert_eq!(board::import(&mut c, &feed, Some(run))?["imported"], count);
+        }
+        let (state, report) = snapshot_with_report(&path, "", false, true)?;
+        let report = report.expect("last imported run report");
+        assert_eq!(state["board_total"], 31);
+        assert_eq!(report.run, "run-imported");
+        assert_eq!(report.event_total, 30);
+        assert_eq!(report.last_event, "lane_done");
+        assert_eq!(report.started_at, "2026-12-10T09:00:00+00:00");
+        assert_eq!(
+            report.event_counts,
+            vec![("run_start".into(), 1), ("lane_done".into(), 29)]
+        );
+        let html = render(&state, Some(&report), &core::demo()?, false, "");
+        assert!(html.contains("最後に取り込んだ Run"));
+        assert!(html.contains("<strong>30</strong> 件"));
+        assert!(!html.contains("synthetic-private-rule"));
+        assert!(snapshot_with_report(&path, "", true, true)?.1.is_none());
+        assert!(snapshot_with_report(&path, "", false, false)?.1.is_none());
         Ok(())
     }
 }

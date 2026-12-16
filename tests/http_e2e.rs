@@ -109,7 +109,7 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
     std::fs::create_dir_all(&run).unwrap();
     std::fs::write(
         run.join("board.jsonl"),
-        "{\"ts\":\"2026-12-12T09:00:00Z\",\"event\":\"run_start\"}\n",
+        "{\"ts\":\"2026-12-12T09:00:00Z\",\"event\":\"run_start\",\"learned_rule\":\"synthetic-private-rule\"}\n",
     )
     .unwrap();
     let daemon = Service::start(
@@ -230,6 +230,11 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
     assert!(html.contains("常駐中"));
     assert!(html.contains("固定の合成ケース"));
     assert!(html.contains("2 件改善"));
+    assert!(html.contains("処理レポート"));
+    assert!(html.contains("run-demo"));
+    assert!(!html.contains("学んだルール"));
+    assert!(!html.contains("synthetic-private-rule"));
+    assert!(visible.get("processing_report").is_none());
     assert_eq!(visible["policy"], "exact-v1");
     assert_eq!(visible["feedback_total"], 1);
     assert_eq!(
@@ -305,6 +310,8 @@ fn assert_proxy_dashboard(db: &Path, oidc: bool) {
     assert_eq!(code, 200);
     assert!(html.contains("プロキシ / 集計のみ"));
     assert!(!html.contains("save-failed"));
+    assert!(!html.contains("処理レポート"));
+    assert!(!html.contains("run-demo"));
     assert_eq!(get("/?after=01", host, &authorized).unwrap().0, 400);
     assert_eq!(
         get("/tester-capture.mjs", host, &authorized).unwrap().0,
