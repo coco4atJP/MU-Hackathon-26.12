@@ -19,7 +19,7 @@ pub enum Level {
     Unknown,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Decision {
     pub difficulty: Difficulty,
     pub threat: Level,
@@ -30,6 +30,16 @@ pub struct Decision {
 
 pub trait DecisionModel {
     fn classify(&self, area: &str, code: &str, count: usize) -> Decision;
+    fn classifier_id(&self) -> &str {
+        "abstaining-baseline-v1"
+    }
+    /// Whether a decision came from a completed classification. A model that
+    /// could not obtain a valid answer returns false; the inbox then keeps
+    /// its previous cursor so the next sync retries instead of treating the
+    /// attempt as synchronized.
+    fn classification_complete(&self, _decision: &Decision) -> bool {
+        true
+    }
 }
 
 pub struct Baseline;

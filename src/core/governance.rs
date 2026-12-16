@@ -110,7 +110,7 @@ impl Gate {
     }
 }
 
-fn valid_path(path: &str) -> bool {
+pub fn valid_path(path: &str) -> bool {
     !path.contains(['\\', ':'])
         && !path.chars().any(char::is_control)
         && path.split('/').all(|segment| {
@@ -123,7 +123,7 @@ fn valid_path(path: &str) -> bool {
 
 /// Minimum control-plane perimeter, independent of the model's grade.
 /// Product owners add nonstandard paths in their protected configuration.
-fn control_path(path: &str) -> bool {
+pub fn control_path(path: &str) -> bool {
     let lowercase = path.to_ascii_lowercase();
     if lowercase == "runtime/pi" || lowercase.starts_with("runtime/pi/") {
         return true;
@@ -149,7 +149,15 @@ fn control_path(path: &str) -> bool {
                 | "ci"
                 | "tests"
                 | "fixtures"
+                | "http"
+                | "http.rs"
+                | "dashboard.rs"
+                | "tester"
                 | "work_orders.rs"
+                | "cycle"
+                | "cycle.rs"
+                | "delivery.rs"
+                | "authority.rs"
                 | "pilot.rs"
                 | "pilot_worker.rs"
                 | "model_worker.rs"
@@ -375,6 +383,11 @@ mod tests {
             "src/core/model_worker.rs",
             "src/core/decision_remote.rs",
             "runtime/pi/package-lock.json",
+            "src/http.rs",
+            "src/http/dashboard.rs",
+            "src/http/dashboard.js",
+            "tester/agent-browser.mjs",
+            "tester/editor.html",
             "src/core/governance.rs",
             "src/permissions.rs",
             "src/monitor.rs",

@@ -2,11 +2,28 @@
 
 動いている製品へのフィードバックで製品を改善し、開発工程の失敗からは **工場の改善方法そのもの** を改善する。ハッカソン版は [Software RSI Factory の既存実装](https://github.com/coco4atJP/software-rsi-factory/commit/50239e49faa142b0e37c2829e7aecf20437dc8d3) を Rust 2024 に移植したものです。
 
-## ローカルで試す
+## 自己改善を一周させる
+
+Rust stable、C コンパイラ、Git、Python 3 があれば、モデルの API キーなしで試せます。
+
+```sh
+cargo build --locked
+python3 examples/closed-loop/demo.py --keep local-runs/notes
+target/debug/factory --db local-runs/notes/factory.sqlite3 cycle-status
+target/debug/factory --db local-runs/notes/factory.sqlite3 dashboard
+```
+
+ノートの下書き消失を自動で検出し、レビューで最初の修正を差し戻します。独立した検証を通った修正だけを一時製品の Git ブランチに統合します。探索頻度と担当選択が変わり、再発時は最初から保存担当が修正します。[ダッシュボード](http://127.0.0.1:8787/)の「改善サイクル」で実績を確認できます。再実行時は新しい保存先を選ぶか、`--keep` を省略してください。
+
+- [オフラインデモと検証範囲](docs/closed-loop-demo.md) — 固定ワーカーと実際の Rust・SQLite・Git を使用
+- [既存製品での常駐実行](docs/cycle.md) — `factory cycle`、独立した監視、再起動、承認、ロールバック
+- [テスト手順の自動生成](docs/strategy-model.md) と [修正・レビューのモデル接続](docs/delivery-model.md) — 明示設定した場合だけ利用
+
+## 分類だけを試す
 
 動作確認の対象は **Ubuntu 24.04（x86_64）** と **macOS 15（Apple Silicon）** です。Macではローカルでソースからビルドして起動します。VMでの `systemd` 常駐・認証プロキシの運用と、GitHub Releases向けのビルド済み配布物は、引き続きLinux向けです。
 
-Rust stable と C コンパイラ（同梱 SQLite のビルド用）が必要です。実行時に Python やモデルの API キーは要りません。
+Rust stable と C コンパイラ（同梱 SQLite のビルド用）が必要です。以下の分類デモの実行には Python やモデルの API キーは要りません。
 
 ```sh
 cargo run --locked -- demo
@@ -37,10 +54,10 @@ cargo run --locked -- dashboard
 | 工程 | この版で動くこと |
 | --- | --- |
 | 収集・Issue | JSONLまたは報告窓口。イベントの重複を排除し、根拠付きのローカル候補を作成。操作シグナルは製品の不具合と区別 |
-| 分類 | 難易度・脅威度・重要度を別々に扱うRustの `DecisionModel`。根拠不足は未判定。明示設定した場合だけ、Issue一覧へ実モデルの助言を表示（キューは変更しない） |
-| Swarm・マージ | 信頼済みのローカル Swarm Harness で読み取り専用ドライラン、外部で作られたログを共有ボードに取り込み。マージ可否は判定のみ |
+| 分類 | 難易度・脅威度・重要度を別々に扱うRustの `DecisionModel`。根拠不足は未判定。明示設定した場合だけ、System OneモデルでIssue一覧の助言表示または `serve` の受信箱トリアージを実行 |
+| Swarm・マージ | `cycle` では実装担当の交代、独立テスト、任意のレビュー、監視承認後にローカルの専用ブランチを更新。外部 Harness のボード取り込みも利用可能 |
 | リリース | マージとは別に、同一リビジョン・スモークテスト・戻し先・承認を確認する判定のみ |
-| 監査・RSI | 分類漏れの候補を別の固定評価セットにかけ、承認後に切り替え・ロールバック。Dreaming の合成実験は製品報告と分離 |
+| 監査・RSI | `factory-monitor` が稼働許可と採否を管理。探索頻度、操作列、担当順を評価し採用・撤回。Dreaming の合成実験は製品報告と分離 |
 
 ```sh
 cargo run --locked -- collect < fixtures/example.jsonl
@@ -56,8 +73,9 @@ cargo run --locked -- issues
 
 ### オプトインのディシジョンモデル
 
-通常の `issues` はオフラインです。必要なときだけ、実モデルによる分類を
-Issue一覧の `advisory` に追加できます。[設定と入出力の境界](docs/decision-model.md)
+通常の `issues` と `serve` はオフラインです。必要なときだけ、System One 形式の
+実モデルによる分類を Issue一覧の `advisory` に追加でき、`serve` に同じ設定を渡すと
+受信箱のキュー状態を更新できます。[設定と入出力の境界](docs/decision-model.md)
 
 ### Swarm Harness
 
@@ -68,7 +86,7 @@ cargo run --locked -- board --run run-id
 cargo run --locked -- board --source-log /path/to/run-id/board.jsonl --follow
 ```
 
-`swarm-plan` のみ Node.js と別途取得した信頼済み Harness が必要です。実モデルは起動しません。`check-merge` と `check-release` は標準入力のJSONから可否を返すだけで、GitHubや配布先への操作は行いません。ライブのエージェント監査、Computer Use、自己修正コードの自動採用、実リリースは未接続です。設計は [設計メモ](docs/design.md)、比較対象は [先行事例](docs/prior-art.md) を参照。
+`swarm-plan` のみ Node.js と別途取得した信頼済み Harness が必要です。実モデルは起動しません。`check-merge` と `check-release` は標準入力のJSONから可否を返すだけで、GitHubや配布先への操作は行いません。監視と製品統合には別の `cycle` 経路を使います。任意の工場コードの自動採用や本番への自動配布は行いません。設計は [設計メモ](docs/design.md)、比較対象は [先行事例](docs/prior-art.md) を参照。
 
 ## 検証
 
@@ -83,6 +101,14 @@ node --test tests/*.test.mjs
 node tests/observation-smoke.mjs
 bash tests/pilot-service-smoke.sh "$PWD/target/debug/factory"
 python3 tests/release-workflow-smoke.py
+python3 tests/monitor-smoke.py "$PWD/target/debug/factory-monitor"
+python3 tests/cycle-smoke.py
+python3 tests/cycle-models-smoke.py
+python3 tests/cycle-service-smoke.py
+python3 tests/delivery-model-smoke.py
+python3 tests/strategy-model-smoke.py
+python3 tests/strategy-cycle-smoke.py "$PWD/target/debug/factory"
+python3 examples/closed-loop/demo.py
 ```
 
 上記は両OSのCIで実行します。スモークテストには Git、Node.js、Python 3、`jq`、`shasum` が必要です。認証プロキシの HTTP 境界テストも両OSで実行します。

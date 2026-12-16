@@ -9,3 +9,4 @@ Thumbs.db
 /local-runs/
 
 /runtime/pi/node_modules/
+__pycache__/

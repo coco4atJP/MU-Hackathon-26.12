@@ -1,4 +1,7 @@
-use crate::{board, core};
+use crate::{
+    board,
+    core::{self, DecisionModel},
+};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -8,7 +11,13 @@ use std::{
 };
 
 type Stamp = (u64, Option<SystemTime>, u64);
-pub fn serve(c: &mut Connection, runs: &Path, poll: u64, dream_interval: u64) -> Result<()> {
+pub fn serve(
+    c: &mut Connection,
+    runs: &Path,
+    poll: u64,
+    dream_interval: u64,
+    model: Option<&dyn DecisionModel>,
+) -> Result<()> {
     ensure!(
         (1..=300).contains(&poll) && (dream_interval == 0 || dream_interval >= 60),
         "poll must be 1–300s; Dreaming must be off or at least 60s"
@@ -52,7 +61,10 @@ pub fn serve(c: &mut Connection, runs: &Path, poll: u64, dream_interval: u64) ->
             failed += usize::from(error);
         }
         cache.retain(|p, _| live.contains(p));
-        core::sync(c)?;
+        match model {
+            Some(model) => core::sync_with_model(c, model)?,
+            None => core::sync(c)?,
+        };
         let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
         let mut last = c
             .query_row("SELECT last_dream FROM runtime_state WHERE id=1", [], |r| {

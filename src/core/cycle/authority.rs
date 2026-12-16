@@ -1,0 +1,139 @@
+//! Only the controller constructs receipts. Neither an agent nor a product
+//! selects the monitor, its control files, its evaluation set or its budget.
+use super::*;
+use std::{
+    fs::File,
+    io::{Seek, Write},
+    process::{Command, Stdio},
+};
+use wait_timeout::ChildExt;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Watch {
+    pub heartbeat: PathBuf,
+    pub permit: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct Permit {
+    status: String,
+    issued_at: i64,
+    expires_at: i64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Verdict {
+    pub status: String,
+    pub reason: String,
+    pub digest: String,
+}
+
+impl Config {
+    pub(super) fn heartbeat(&self, progress: u64, busy: bool) -> Result<()> {
+        if let Some(w) = &self.watch {
+            let mut file =
+                tempfile::NamedTempFile::new_in(w.heartbeat.parent().context("heartbeat parent")?)?;
+            writeln!(
+                file,
+                "{}",
+                json!({"at":now(),"progress":progress,"busy":busy})
+            )?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o640))?;
+            }
+            file.persist(&w.heartbeat)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn permitted(&self) -> Result<bool> {
+        ensure!(
+            self.control.symlink_metadata()?.is_dir(),
+            "missing monitor control directory"
+        );
+        match self.control.join("pause").symlink_metadata() {
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let Some(w) = &self.watch else {
+            return Ok(true);
+        };
+        let Ok(info) = w.permit.symlink_metadata() else {
+            return Ok(false);
+        };
+        if !info.is_file() {
+            return Ok(false);
+        }
+        let p: Permit = read_json(File::open(&w.permit)?, 1024)?;
+        let t = now();
+        Ok(p.status == "allow"
+            && (0..=t).contains(&p.issued_at)
+            && t < p.expires_at
+            && p.expires_at - p.issued_at <= 121)
+    }
+
+    pub(super) fn budget(&self) -> Result<usize> {
+        let result: Value = self.ask("budget", None)?;
+        let n = result["max_attempts"].as_u64().context("invalid budget")?;
+        ensure!((1..=8).contains(&n), "monitor paused or invalid budget");
+        Ok(n as usize)
+    }
+
+    fn ask<T: serde::de::DeserializeOwned>(
+        &self,
+        action: &str,
+        receipt: Option<&Value>,
+    ) -> Result<T> {
+        ensure!(self.permitted()?, "controller paused or permit expired");
+        let mut cmd = Command::new(&self.monitor);
+        cmd.arg(action).arg("--control").arg(&self.control);
+        if receipt.is_some()
+            && let Some(m) = &self.monitor_model
+        {
+            cmd.arg("--decision-worker")
+                .arg(&m.worker)
+                .arg("--decision-config")
+                .arg(&m.config);
+        }
+        let mut input = tempfile::tempfile()?;
+        serde_json::to_writer(&mut input, &receipt)?;
+        input.rewind()?;
+        let mut output = tempfile::tempfile()?;
+        let mut child = cmd
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .stdin(Stdio::from(input))
+            .stdout(output.try_clone()?)
+            .spawn()
+            .context("start independent factory-monitor")?;
+        let Some(status) = child.wait_timeout(Duration::from_secs(12))? else {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("monitor timeout")
+        };
+        ensure!(status.success(), "monitor refused receipt");
+        output.rewind()?;
+        read_json(output, 2048)
+    }
+
+    pub(super) fn gate(&self, receipt: &Value) -> Result<Verdict> {
+        let result: Verdict = self.ask("check", Some(receipt))?;
+        ensure!(
+            receipt["digest"] == result.digest
+                && matches!(
+                    result.status.as_str(),
+                    "allow" | "blocked" | "needs-approval"
+                )
+                && token(&result.reason),
+            "invalid monitor receipt"
+        );
+        ensure!(self.permitted()?, "permit revoked during check");
+        Ok(result)
+    }
+}

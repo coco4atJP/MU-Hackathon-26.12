@@ -10,6 +10,8 @@ use std::{
 };
 use wait_timeout::ChildExt;
 
+pub(crate) const MAX_REQUEST_BYTES: usize = 4096;
+
 pub(crate) struct Worker {
     path: PathBuf,
     pub(crate) model_config: Option<PathBuf>,
@@ -43,7 +45,10 @@ impl Worker {
     ) -> Result<O> {
         let mut payload = serde_json::to_vec(request)?;
         payload.push(b'\n');
-        ensure!(payload.len() <= 4096, "worker request exceeds size limit");
+        ensure!(
+            payload.len() <= MAX_REQUEST_BYTES,
+            "worker request exceeds size limit"
+        );
         let mut input = tempfile::tempfile()?;
         input.write_all(&payload)?;
         input.rewind()?;

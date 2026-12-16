@@ -40,10 +40,11 @@
     return match ? match[1] : iso;
   }
 
-  function sumValues(obj) {
-    if (!obj || typeof obj !== "object") return 0;
-    return Object.values(obj).reduce(
-      (acc, v) => acc + (typeof v === "number" ? v : 0),
+  function activeIssueCount(issues) {
+    if (!issues || typeof issues !== "object") return 0;
+    return Object.entries(issues).reduce(
+      (total, [state, count]) =>
+        total + (state === "inactive" || typeof count !== "number" ? 0 : count),
       0
     );
   }
@@ -422,6 +423,100 @@
     }
   }
 
+  function renderProcessingReport(report) {
+    const body = $("processing-report-body");
+    if (!body) return;
+    const make = (tag, className, text) => {
+      const el = document.createElement(tag);
+      if (className) el.className = className;
+      if (text !== undefined) el.textContent = text;
+      return el;
+    };
+    body.replaceChildren();
+    if (!report || typeof report !== "object") {
+      body.appendChild(make("p", "report-empty", "まだ処理記録がありません"));
+      return;
+    }
+
+    const grid = make("dl", "report-grid");
+    const addRow = (label, value, wide = false) => {
+      const row = make("div", wide ? "report-wide" : "");
+      row.append(make("dt", "", label), value);
+      grid.appendChild(row);
+    };
+    const addValue = (label, value) => {
+      const dd = make("dd");
+      dd.appendChild(value);
+      addRow(label, dd);
+    };
+    addValue("Run ID", make("code", "", String(report.run ?? "—")));
+    addValue("開始・初回記録", make("time", "", String(report.started_at ?? "—")));
+    const total = make("dd");
+    total.append(
+      make("strong", "", String(report.event_total ?? 0)),
+      document.createTextNode(" 件")
+    );
+    addRow("イベント総数", total);
+
+    const last = make("dd");
+    last.append(
+      make("code", "", String(report.last_event ?? "—")),
+      document.createTextNode(" "),
+      make("time", "", String(report.last_at ?? "—"))
+    );
+    addRow("最後に取り込んだイベント", last);
+
+    const counts = make("dd");
+    const list = make("ul", "report-counts");
+    for (const item of Array.isArray(report.event_counts) ? report.event_counts : []) {
+      if (!Array.isArray(item) || item.length < 2) continue;
+      const li = make("li");
+      li.append(
+        make("code", "", String(item[0])),
+        document.createTextNode(` ${item[1]}`)
+      );
+      list.appendChild(li);
+    }
+    counts.appendChild(list);
+    addRow("イベント別件数", counts, true);
+    body.appendChild(grid);
+  }
+
+  function updatePager(next) {
+    const pager = $("issues-pager");
+    if (!pager) return;
+    const link = (href, label) => {
+      const a = document.createElement("a");
+      a.href = href;
+      a.textContent = label;
+      pager.appendChild(a);
+    };
+    pager.replaceChildren();
+    if (afterCursor) link("/", "← 最初のページ");
+    if (typeof next === "string" && next) {
+      link(`/?after=${encodeURIComponent(next)}`, "次の50件 →");
+    }
+  }
+
+  function renderCycle(cycle) {
+    const strip = $("cycle-status");
+    if (!strip) return;
+    const labels = {
+      running: "実行中", idle: "待機中", paused: "一時停止", blocked: "採用見送り", error: "エラー",
+    };
+    if (!cycle || !Object.hasOwn(labels, cycle.state)) {
+      strip.hidden = true;
+      return;
+    }
+    strip.dataset.state = cycle.state;
+    $("cycle-state").textContent = labels[cycle.state];
+    $("cycle-at").textContent = `最終記録 ${formatUtcFull(cycle.at)}`;
+    for (const field of strip.querySelectorAll("[data-cycle]")) {
+      field.textContent = String(cycle[field.dataset.cycle]);
+    }
+    strip.hidden = false;
+  }
+
   function applySnapshot(s) {
     const hb = s.heartbeat;
     const statusChip = $("health-rack");
@@ -461,7 +556,7 @@
     const issuesMap = s.issues || {};
     const needsTriage = Number(issuesMap["needs-triage"] || 0);
     const investigate = Number(issuesMap["investigate"] || 0);
-    const openTotal = sumValues(issuesMap);
+    const openTotal = activeIssueCount(issuesMap);
     const kpiQueue = $("kpi-queue");
     if (kpiQueue) kpiQueue.textContent = String(openTotal);
     const subTriage = $("sub-triage");
@@ -496,10 +591,15 @@
     }
 
     if (!isLan) {
+      renderCycle(s.cycle);
       updateIntakeManifold(s.feedback_ports);
       updateBeltCapsules(s.issue_items);
       renderIssues(s.issue_items);
       renderEvents(s.events);
+      if (Object.prototype.hasOwnProperty.call(s, "processing_report")) {
+        renderProcessingReport(s.processing_report);
+      }
+      updatePager(s.next);
     }
   }
 

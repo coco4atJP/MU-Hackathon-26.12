@@ -71,10 +71,10 @@ impl<'a> ProxyView<'a> {
 
 fn render_processing_report(out: &mut String, report: Option<&board::ProcessingReport>) {
     out.push_str(
-        "<section aria-labelledby=\"processing-report\" class=\"report\"><div class=\"sectionhead\"><h2 id=\"processing-report\">処理レポート</h2><span>最後に取り込んだ Run</span></div>",
+        "<section aria-labelledby=\"processing-report\" class=\"report\"><div class=\"sectionhead\"><h2 id=\"processing-report\">処理レポート</h2><span>最後に取り込んだ Run</span></div><div id=\"processing-report-body\">",
     );
     let Some(report) = report else {
-        out.push_str("<p class=\"report-empty\">まだ処理記録がありません</p></section>");
+        out.push_str("<p class=\"report-empty\">まだ処理記録がありません</p></div></section>");
         return;
     };
     let _ = write!(
@@ -94,7 +94,7 @@ fn render_processing_report(out: &mut String, report: Option<&board::ProcessingR
         let _ = write!(out, "<li><code>{}</code> {count}</li>", escape(event));
     }
     out.push_str("</ul></dd></div>");
-    out.push_str("</dl></section>");
+    out.push_str("</dl></div></section>");
 }
 
 fn fmt_time_full(v: &Value) -> String {
@@ -894,7 +894,7 @@ fn render_right_rail(
                 r#"<div id="issues-filter-empty" class="empty-card hidden-row">条件に一致する Issue はありません</div>"#,
             );
         }
-        out.push_str(r#"</div><nav class="pager" aria-label="Issueのページ">"#);
+        out.push_str(r#"</div><nav class="pager" id="issues-pager" aria-label="Issueのページ">"#);
         if !after.is_empty() {
             out.push_str(r#"<a href="/">← 最初のページ</a>"#);
         }
@@ -1015,6 +1015,45 @@ fn render_right_rail(
     out.push_str("</aside>");
 }
 
+fn render_cycle(out: &mut String, cycle: &Value) {
+    // Keep a hidden mount point for factories started after the dashboard.
+    let state = cycle["state"].as_str().unwrap_or("");
+    let label = match state {
+        "running" => "実行中",
+        "idle" => "待機中",
+        "paused" => "一時停止",
+        "blocked" => "採用見送り",
+        "error" => "エラー",
+        _ => "",
+    };
+    let hidden = if label.is_empty() { " hidden" } else { "" };
+    let _ = write!(
+        out,
+        r#"<section id="cycle-status" data-state="{}" aria-label="改善サイクルの最新記録"{hidden}>
+  <div class="cycle-head"><h2>改善サイクル</h2><strong id="cycle-state" role="status">{label}</strong>
+  <time id="cycle-at">最終記録 {}</time></div><dl>"#,
+        escape(state),
+        fmt_time_full(&cycle["at"]),
+    );
+    for (key, title) in [
+        ("feedback_version", "フィードバック版"),
+        ("swarm_version", "Swarm版"),
+        ("findings", "発見"),
+        ("attempts", "試行"),
+        ("merges", "マージ"),
+        ("pending", "未完了"),
+    ] {
+        let value = cycle[key]
+            .as_u64()
+            .map_or_else(String::new, |n| n.to_string());
+        let _ = write!(
+            out,
+            r#"<div><dt>{title}</dt><dd data-cycle="{key}">{value}</dd></div>"#
+        );
+    }
+    out.push_str("</dl></section>");
+}
+
 fn render(
     s: &Value,
     report: Option<&board::ProcessingReport>,
@@ -1075,6 +1114,9 @@ fn render(
     );
 
     render_kinetic_flow_svg(&mut out, s, replay, lan);
+    if !lan {
+        render_cycle(&mut out, &s["cycle"]);
+    }
     out.push_str("</div>");
 
     render_right_rail(&mut out, s, report, replay, lan, after);
@@ -1120,7 +1162,7 @@ pub fn dashboard(
         } else if url == "/dashboard.js" {
             reply(request, 404, "text/plain", "Not found".into());
         } else {
-            match snapshot_with_report(path, after, aggregate, url == "/") {
+            match snapshot_with_report(path, after, aggregate, !aggregate) {
                 Ok((state, report)) if url == "/" => {
                     let body = render(&state, report.as_ref(), &replay, aggregate, after);
                     reply(request, 200, "text/html", body);
@@ -1141,6 +1183,7 @@ pub fn dashboard(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     #[test]
     fn proxy_configuration_rejects_wildcards_and_empty_access() {
         let valid = ["viewer@example.test".to_string()];
@@ -1184,12 +1227,55 @@ mod tests {
     }
 
     #[test]
+    fn cycle_summary_is_filtered_optional_and_local_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let c = core::db(&path)?;
+        let snapshot = || snapshot_with_report(&path, "", false, true).map(|pair| pair.0);
+        assert!(snapshot()?.get("cycle").is_none());
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cycle_status(id INTEGER PRIMARY KEY, summary TEXT NOT NULL)",
+        )?;
+        let save = |v: &Value| {
+            c.execute(
+                "INSERT OR REPLACE INTO cycle_status VALUES(1,?)",
+                [v.to_string()],
+            )
+        };
+        let mut cycle = json!({
+            "at": 1767225600, "state": "running", "feedback_version": 3, "swarm_version": 2,
+            "findings": 10, "attempts": 8, "merges": 4, "pending": 1, "note": "private-mark"
+        });
+        save(&cycle)?;
+        let state = snapshot()?;
+        assert_eq!(state["cycle"]["merges"], 4);
+        assert!(state["cycle"].get("note").is_none());
+        let replay = core::demo()?;
+        let html = render(&state, None, &replay, false, "");
+        assert!(html.contains("最終記録 2026-01-01 00:00:00Z"));
+        assert!(html.contains(r#"data-cycle="merges">4</dd>"#));
+        assert!(!html.contains("private-mark"));
+        let proxy = snapshot_for(&path, "", true)?;
+        assert!(proxy.get("cycle").is_none());
+        assert!(!render(&proxy, None, &replay, true, "").contains("改善サイクル"));
+        cycle["state"] = json!("unrecognized");
+        save(&cycle)?;
+        assert!(snapshot()?.get("cycle").is_none());
+        cycle["state"] = json!("blocked");
+        cycle["merges"] = json!(-1);
+        save(&cycle)?;
+        assert!(snapshot()?.get("cycle").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn processing_report_shows_empty_message_when_board_has_no_records() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("factory.sqlite");
         let _ = core::db(&path)?;
         let (state, report) = snapshot_with_report(&path, "", false, true)?;
         assert!(report.is_none());
+        assert!(state["processing_report"].is_null());
         let html = render(&state, report.as_ref(), &core::demo()?, false, "");
         assert!(html.contains("処理レポート"));
         assert!(html.contains("まだ処理記録がありません"));
@@ -1225,6 +1311,8 @@ mod tests {
         let (state, report) = snapshot_with_report(&path, "", false, true)?;
         let report = report.expect("last imported run report");
         assert_eq!(state["board_total"], 31);
+        assert_eq!(state["processing_report"]["run"], "run-imported");
+        assert_eq!(state["processing_report"]["event_total"], 30);
         assert_eq!(report.run, "run-imported");
         assert_eq!(report.event_total, 30);
         assert_eq!(report.last_event, "lane_done");
@@ -1239,6 +1327,44 @@ mod tests {
         assert!(!html.contains("synthetic-private-rule"));
         assert!(snapshot_with_report(&path, "", true, true)?.1.is_none());
         assert!(snapshot_with_report(&path, "", false, false)?.1.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn queue_counts_exclude_inactive_issues() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let c = core::db(&path)?;
+        for (id, state) in [
+            ("active-issue", "needs-triage"),
+            ("inactive-issue", "inactive"),
+        ] {
+            c.execute(
+                "INSERT INTO factory_issues(id,kind,area,code,state,evidence_ids,updated_at) VALUES (?,?,?,?,?,?,?)",
+                rusqlite::params![
+                    id,
+                    "product",
+                    "editor",
+                    id,
+                    state,
+                    r#"["evidence-id"]"#,
+                    "2026-01-01T00:00:00Z"
+                ],
+            )?;
+        }
+        let (state, _) = snapshot_with_report(&path, "", false, false)?;
+        assert_eq!(state["issues"], json!({"needs-triage": 1}));
+        assert!(state["issues"].get("inactive").is_none());
+        let html = render(&state, None, &core::demo()?, false, "");
+        let marker = "id=\"kpi-queue\"";
+        let at = html.find(marker).context("missing kpi-queue")?;
+        let open = at + html[at..].find('>').context("missing kpi-queue tag end")?;
+        let close = open
+            + 1
+            + html[open + 1..]
+                .find("</text>")
+                .context("missing kpi-queue end")?;
+        assert_eq!(&html[open + 1..close], "1");
         Ok(())
     }
 }
