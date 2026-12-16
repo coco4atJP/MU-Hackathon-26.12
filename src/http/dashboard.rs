@@ -10,38 +10,91 @@ const ICON_SEARCH: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="curren
 const ICON_BUG: &str = r#"<svg class="kind-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 2 1.9 1.9M14.1 3.9 16 2"/><rect x="7" y="7" width="10" height="12" rx="5"/><path d="M4 13h3m10 0h3M5 9l2.5 1.5M19 9l-2.5 1.5M5 17l2.5-1.5M19 17l-2.5-1.5"/></svg>"#;
 const ICON_TAP: &str = r#"<svg class="kind-icon friction" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 11V4a1.5 1.5 0 0 1 3 0v6"/><path d="M15 9.5a1.5 1.5 0 0 1 3 0V14a6 6 0 0 1-12 0v-2a1.5 1.5 0 0 1 3 0"/><path d="M9 12V7.5a1.5 1.5 0 0 1 3 0V11"/></svg>"#;
 
-#[derive(Clone, Copy)]
-struct Lan {
-    network: u32,
-    mask: u32,
+struct ProxyView<'a> {
+    host: &'a str,
+    users: &'a [String],
+    identity_header: &'static str,
 }
-impl Lan {
-    fn parse(ip: Ipv4Addr, cidr: &str) -> Result<Self> {
-        let (network, prefix) = cidr
-            .split_once('/')
-            .ok_or_else(|| anyhow!("expected IPv4 CIDR"))?;
-        let network: Ipv4Addr = network.parse()?;
-        let prefix: u32 = prefix.parse()?;
+
+impl<'a> ProxyView<'a> {
+    fn new(host: &'a str, users: &'a [String], oidc: bool) -> Result<Self> {
         ensure!(
-            ip.is_private() && network.is_private() && (16..=32).contains(&prefix),
-            "LAN requires RFC1918 IPv4 and a /16–/32 allowlist"
+            host.len() <= 253
+                && host.contains('.')
+                && host.parse::<std::net::IpAddr>().is_err()
+                && host.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }),
+            "proxy host must be a DNS name without a scheme, port or path"
         );
-        let mask = u32::MAX << (32 - prefix);
-        let network = u32::from(network);
         ensure!(
-            network & mask == network,
-            "CIDR must use its network address"
+            !users.is_empty()
+                && users.iter().all(|u| {
+                    !u.is_empty()
+                        && u.len() <= 254
+                        && u.bytes()
+                            .all(|b| b.is_ascii_graphic() && !b",*".contains(&b))
+                }),
+            "configure one or more exact proxy user identities"
         );
-        let scope = Self { network, mask };
-        ensure!(
-            scope.allows(IpAddr::V4(ip)),
-            "LAN IP must belong to the allowed subnet"
-        );
-        Ok(scope)
+        Ok(Self {
+            host,
+            users,
+            identity_header: if oidc {
+                "Factory-Verified-User"
+            } else {
+                "Tailscale-User-Login"
+            },
+        })
     }
-    fn allows(self, peer: IpAddr) -> bool {
-        matches!(peer, IpAddr::V4(ip) if u32::from(ip) & self.mask == self.network)
+
+    fn allows(&self, request: &Request, backend_host: &str) -> bool {
+        request
+            .remote_addr()
+            .is_some_and(|peer| peer.ip().is_loopback())
+            && unique_header(request, "Host").is_some_and(|h| {
+                h == backend_host
+                    || h.eq_ignore_ascii_case(self.host)
+                    || h.strip_suffix(":443")
+                        .is_some_and(|h| h.eq_ignore_ascii_case(self.host))
+            })
+            && unique_header(request, self.identity_header)
+                .is_some_and(|identity| self.users.iter().any(|u| u == identity))
     }
+}
+
+fn render_processing_report(out: &mut String, report: Option<&board::ProcessingReport>) {
+    out.push_str(
+        "<section aria-labelledby=\"processing-report\" class=\"report\"><div class=\"sectionhead\"><h2 id=\"processing-report\">処理レポート</h2><span>最後に取り込んだ Run</span></div>",
+    );
+    let Some(report) = report else {
+        out.push_str("<p class=\"report-empty\">まだ処理記録がありません</p></section>");
+        return;
+    };
+    let _ = write!(
+        out,
+        "<dl class=\"report-grid\"><div><dt>Run ID</dt><dd><code>{}</code></dd></div>\
+         <div><dt>開始・初回記録</dt><dd><time>{}</time></dd></div>\
+         <div><dt>イベント総数</dt><dd><strong>{}</strong> 件</dd></div>\
+         <div><dt>最後に取り込んだイベント</dt><dd><code>{}</code> <time>{}</time></dd></div>\
+         <div class=\"report-wide\"><dt>イベント別件数</dt><dd><ul class=\"report-counts\">",
+        escape(&report.run),
+        escape(&report.started_at),
+        report.event_total,
+        escape(&report.last_event),
+        escape(&report.last_at),
+    );
+    for (event, count) in &report.event_counts {
+        let _ = write!(out, "<li><code>{}</code> {count}</li>", escape(event));
+    }
+    out.push_str("</ul></dd></div>");
+    out.push_str("</dl></section>");
 }
 
 fn fmt_time_full(v: &Value) -> String {
@@ -128,7 +181,7 @@ fn render_svg_intake(out: &mut String, s: &Value, lan: bool) {
             r##"<g aria-label="集計インフロー">
   <rect x="22" y="294" width="102" height="50" rx="8" fill="#ffffff" stroke="#111316" stroke-width="2.2"/>
   <text x="73" y="316" text-anchor="middle" fill="#111316" font-size="11" font-weight="900">集計インフロー</text>
-  <text x="73" y="332" text-anchor="middle" fill="#687382" font-size="9" font-weight="700" class="mono">LAN ONLY</text>
+  <text x="73" y="332" text-anchor="middle" fill="#687382" font-size="9" font-weight="700" class="mono">集計のみ</text>
   <path d="M 124 319 L 176 319" stroke="#111316" stroke-width="11" fill="none"/>
   <path d="M 124 319 L 176 319" stroke="#00b368" stroke-width="6" fill="none"/>
   <path d="M 124 319 L 176 319" stroke="#c4ff2e" stroke-width="2.4" fill="none" class="stream-emerald"/>
@@ -477,7 +530,7 @@ fn render_kinetic_flow_svg(out: &mut String, s: &Value, replay: &Value, lan: boo
   </g>
 
   <!-- Upward Safety-Orange Return Pipe + Physical Valve: LAB-B -> UNIT-02 -->
-  <g class="station-hit" data-open-approval="true" role="button" tabindex="0" aria-label="手動承認バルブ（承認モーダルを開く）">
+  <g aria-hidden="true">
     <path d="M 594 590 L 594 446 Q 594 430 578 430 L 556 430 Q 540 430 540 414 L 540 374" stroke="#111316" stroke-width="16" fill="none"/>
     <path d="M 594 590 L 594 446 Q 594 430 578 430 L 556 430 Q 540 430 540 414 L 540 374" stroke="#ff4d1a" stroke-width="10" fill="none"/>
     <path d="M 594 590 L 594 446 Q 594 430 578 430 L 556 430 Q 540 430 540 414 L 540 374" stroke="#ffd400" stroke-width="2.6" fill="none" class="stream-orange"/>
@@ -485,7 +538,7 @@ fn render_kinetic_flow_svg(out: &mut String, s: &Value, replay: &Value, lan: boo
     <circle cx="594" cy="540" r="14" fill="#ff4d1a" stroke="#111316" stroke-width="2.4"/>
     <line x1="585" y1="531" x2="603" y2="549" stroke="#ffffff" stroke-width="2.6"/>
     <line x1="603" y1="531" x2="585" y2="549" stroke="#ffffff" stroke-width="2.6"/>
-    <text x="616" y="544" fill="#fde68a" font-size="11.5" font-weight="800">手動承認バルブ · 復元</text>
+    <text x="616" y="544" fill="#fde68a" font-size="11.5" font-weight="800">変更はCLIで管理</text>
   </g>
 
   <!-- ==================== YELLOW/BLACK HAZARD BULKHEAD (PAINTED ON TOP) ==================== -->
@@ -576,7 +629,7 @@ fn render_kinetic_flow_svg(out: &mut String, s: &Value, replay: &Value, lan: boo
   </g>
 
   <!-- UNIT-04: 2.5D Crossing-Gate Release Station -->
-  <g class="station-hit" data-open-approval="true" role="button" tabindex="0" aria-label="UNIT-04 出荷ゲート リリース（承認モーダルを開く）">
+  <g role="group" aria-label="UNIT-04 出荷ゲート（読み取り専用）">
     <polygon points="894,138 908,126 1034,126 1034,290 1020,302 894,302" fill="#d4d2c9" stroke="#111316" stroke-width="2.4" stroke-linejoin="round"/>
     <rect class="hit-outline hit-face" x="894" y="138" width="126" height="164" rx="9" fill="#ffffff" stroke="#111316" stroke-width="2.4"/>
     <text x="906" y="158" fill="#687382" font-size="10.5" font-weight="800" class="mono">UNIT-04</text>
@@ -703,7 +756,14 @@ fn render_kinetic_flow_svg(out: &mut String, s: &Value, replay: &Value, lan: boo
     );
 }
 
-fn render_right_rail(out: &mut String, s: &Value, replay: &Value, lan: bool, after: &str) {
+fn render_right_rail(
+    out: &mut String,
+    s: &Value,
+    report: Option<&board::ProcessingReport>,
+    replay: &Value,
+    lan: bool,
+    after: &str,
+) {
     let mascot_say = if s["heartbeat"].as_f64().is_none() {
         "待機中…"
     } else if lan {
@@ -726,21 +786,6 @@ fn render_right_rail(out: &mut String, s: &Value, replay: &Value, lan: bool, aft
   <div class="inspector-top">
     <h2 class="inspector-heading">STATION INSPECTOR</h2>"#,
     );
-    if !lan {
-        let approval = &s["approval"];
-        let can_promote = approval["can_promote"].as_bool().unwrap_or(false);
-        let pending_rel = approval["pending_releases"].as_array().map_or(0, Vec::len);
-        let total_pending = usize::from(can_promote) + pending_rel;
-        let pending_cls = if total_pending > 0 {
-            "approval-trigger has-pending"
-        } else {
-            "approval-trigger"
-        };
-        let _ = write!(
-            out,
-            r#"<button type="button" id="open-approval-btn" class="{pending_cls}" aria-haspopup="dialog" aria-controls="approval-modal"><span>🔓 承認ゲート</span><span class="approval-badge" id="approval-count">{total_pending}</span></button>"#
-        );
-    }
     out.push_str(
         r#"</div>
   <div class="hw-tabs" role="tablist" aria-label="インスペクター切替">"#,
@@ -750,7 +795,7 @@ fn render_right_rail(out: &mut String, s: &Value, replay: &Value, lan: bool, aft
         let _ = write!(
             out,
             r#"<button type="button" class="hw-tab is-active" role="tab" aria-selected="true" data-tab="rsi"><span class="hw-tab-dot"></span><span>RSI差分</span><span class="hw-tab-count">{}</span></button>
-    <button type="button" class="hw-tab" role="tab" aria-selected="false" data-tab="laninfo"><span class="hw-tab-dot"></span><span>LAN境界</span></button>"#,
+    <button type="button" class="hw-tab" role="tab" aria-selected="false" data-tab="laninfo"><span class="hw-tab-dot"></span><span>公開範囲</span></button>"#,
             eval_cases.len()
         );
     } else {
@@ -859,10 +904,9 @@ fn render_right_rail(out: &mut String, s: &Value, replay: &Value, lan: bool, aft
         out.push_str("</nav></div>");
 
         // Pane 2: Swarm Execution Events
-        out.push_str(
-            r#"<div class="inspector-pane" data-pane="swarm">
-    <div class="card-stack" id="events-stack">"#,
-        );
+        out.push_str(r#"<div class="inspector-pane" id="swarm" data-pane="swarm">"#);
+        render_processing_report(out, report);
+        out.push_str(r#"<div class="card-stack" id="events-stack">"#);
         if event_slice.is_empty() {
             out.push_str(r#"<div class="empty-card">ボードイベントなし</div>"#);
         } else {
@@ -903,6 +947,9 @@ fn render_right_rail(out: &mut String, s: &Value, replay: &Value, lan: bool, aft
         out,
         r#"<div class="inspector-pane{rsi_active}" data-pane="rsi"><div class="card-stack">"#
     );
+    if !lan {
+        out.push_str(r#"<p class="lan-card">表示のみ。分類ルールの昇格・復元はローカルCLIの <code>promote --approve</code> / <code>rollback</code> で行います。</p>"#);
+    }
     for (name, is_fixed, is_reg) in &eval_cases {
         let (cls, label, sub, fixed_attr) = if *is_fixed {
             (
@@ -927,7 +974,7 @@ fn render_right_rail(out: &mut String, s: &Value, replay: &Value, lan: bool, aft
     if lan {
         out.push_str(
             r#"<div class="inspector-pane" data-pane="laninfo">
-  <div class="lan-card">LANビューには報告内容・根拠ID・実行ログを表示しません。集計値と固定の合成リプレイ結果のみを閲覧できます。</div>
+  <div class="lan-card">プロキシビューには報告内容・根拠ID・実行ログを表示しません。集計値と固定の合成リプレイ結果のみを閲覧できます。</div>
 </div>"#,
         );
     }
@@ -937,7 +984,7 @@ fn render_right_rail(out: &mut String, s: &Value, replay: &Value, lan: bool, aft
     // Bottom Strip of Right Rail
     if lan {
         out.push_str(
-            r#"<footer class="rail-footer lan-strip"><span>LANビューには報告内容・根拠ID・実行ログを表示しません。</span></footer>"#,
+            r#"<footer class="rail-footer lan-strip"><span>プロキシビューには報告内容・根拠ID・実行ログを表示しません。</span></footer>"#,
         );
     } else {
         let latest_str = event_slice
@@ -968,201 +1015,13 @@ fn render_right_rail(out: &mut String, s: &Value, replay: &Value, lan: bool, aft
     out.push_str("</aside>");
 }
 
-fn render_approval_modal(out: &mut String, s: &Value) {
-    let approval = &s["approval"];
-    let active_policy = escape(approval["policy"].as_str().unwrap_or(core::BASE));
-    let candidate = escape(approval["candidate"].as_str().unwrap_or(core::NEXT));
-    let can_promote = approval["can_promote"].as_bool().unwrap_or(false);
-    let can_rollback = approval["can_rollback"].as_bool().unwrap_or(false);
-    let eval_cases = approval["eval_cases"].as_u64().unwrap_or(0);
-    let eval_fixed = approval["eval_fixed"].as_u64().unwrap_or(0);
-    let eval_reg = approval["eval_regressions"].as_u64().unwrap_or(0);
-    let areas: Vec<&str> = approval["proposal_areas"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    let area_summary = if areas.is_empty() {
-        format!(
-            "現在未統合の別名提案はありません · 固定評価 {eval_cases} 件中 {eval_fixed} 件改善 / 回帰 {eval_reg} 件"
-        )
-    } else {
-        format!(
-            "別名観測あり（領域: {}） · 固定評価 {eval_cases} 件中 {eval_fixed} 件改善 / 回帰 {eval_reg} 件",
-            escape(&areas.join(", "))
-        )
-    };
-    let (pill_cls, pill_txt) = if can_rollback {
-        ("gate-status-pill active", "昇格稼働中")
-    } else if can_promote {
-        ("gate-status-pill ready", "承認待ち 1 件")
-    } else {
-        ("gate-status-pill", "候補なし")
-    };
-    let promote_display = if can_promote { "flex" } else { "none" };
-    let rollback_display = if can_rollback { "flex" } else { "none" };
-    let empty_display = if !can_promote && !can_rollback {
-        "block"
-    } else {
-        "none"
-    };
-
-    let _ = write!(
-        out,
-        r#"<div id="approval-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="approval-modal-title" aria-hidden="true">
-  <div class="approval-drawer">
-    <div class="drawer-hazard" aria-hidden="true"></div>
-    <header class="drawer-head">
-      <div>
-        <h2 id="approval-modal-title" class="drawer-title">APPROVAL GATE // 手動承認センター</h2>
-        <p class="drawer-sub">ローカル管理者操作のみ · すべての切替は SQLite 監査ログへ記録されます</p>
-      </div>
-      <button type="button" id="close-approval-btn" class="drawer-close">✕ 閉じる</button>
-    </header>
-    <div class="drawer-body">
-      <div id="approval-flash" class="drawer-flash" role="status" aria-live="polite"></div>
-
-      <section class="gate-card" aria-labelledby="policy-gate-head">
-        <div class="gate-card-head">
-          <h3 id="policy-gate-head">01. 分類ルールの昇格 / ロールバック</h3>
-          <span id="gate-policy-pill" class="{pill_cls}">{pill_txt}</span>
-        </div>
-        <div class="gate-flow-line">
-          <span>現行</span><code id="gate-active-policy" class="gate-code">{active_policy}</code>
-          <span>→</span>
-          <span>候補</span><code class="gate-code next">{candidate}</code>
-        </div>
-        <p id="gate-proposal-areas" class="gate-meta">{area_summary}</p>
-        <div id="promote-controls" style="display:{promote_display};flex-direction:column;gap:8px">
-          <label class="confirm-check">
-            <input type="checkbox" id="policy-confirm-check">
-            <span>独立した固定評価（回帰0件）と観測根拠を確認し、実運用ルールへの昇格を承認する</span>
-          </label>
-          <div class="gate-actions">
-            <button type="button" id="policy-promote-btn" class="approve-btn" disabled>✓ 昇格を承認して切替 ({candidate})</button>
-          </div>
-        </div>
-        <div id="rollback-controls" class="gate-actions" style="display:{rollback_display}">
-          <button type="button" id="policy-rollback-btn" class="rollback-btn">↩ exact-v1 へロールバック</button>
-        </div>
-        <p id="no-proposal-note" class="gate-meta" style="display:{empty_display}">昇格可能な候補が揃うとここから承認できます。</p>
-      </section>
-
-      <section class="gate-card" aria-labelledby="release-gate-head">
-        <div class="gate-card-head">
-          <h3 id="release-gate-head">02. 出荷ゲート リリース候補の承認</h3>
-          <span class="gate-status-pill">UNIT-04</span>
-        </div>
-        <div id="release-approvals-list">"#
-    );
-
-    let pending_releases = approval["pending_releases"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    if pending_releases.is_empty() {
-        out.push_str(
-            r#"<p class="gate-meta">🔒 承認待ちのリリース候補はありません（外部配布は未接続）。</p>"#,
-        );
-    } else {
-        for cand in pending_releases {
-            let id_raw = cand["id"].as_str().unwrap_or("");
-            let id_short = escape(&id_raw.chars().take(12).collect::<String>());
-            let prod = escape(cand["product"].as_str().unwrap_or("product"));
-            let cutoff = cand["cutoff"].as_i64().unwrap_or(0);
-            let _ = write!(
-                out,
-                r#"<div class="release-row"><div class="release-row-head"><span>{prod} · cutoff {cutoff}</span><code title="{}">{id_short}</code></div></div>"#,
-                escape(id_raw)
-            );
-        }
-    }
-
-    out.push_str(
-        r#"</div>
-      </section>
-
-      <section class="gate-card" aria-labelledby="audit-log-head">
-        <div class="gate-card-head">
-          <h3 id="audit-log-head">03. 承認監査ログ（decisions）</h3>
-          <span class="gate-status-pill">SQLite</span>
-        </div>
-        <div id="audit-log-list" class="audit-terminal">"#,
-    );
-
-    let decisions = approval["decisions"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    if decisions.is_empty() {
-        out.push_str(r#"<div class="audit-empty">まだ承認・ロールバック履歴はありません</div>"#);
-    } else {
-        for d in decisions {
-            let action = d["action"].as_str().unwrap_or("decision");
-            let prev = escape(d["previous"].as_str().unwrap_or("—"));
-            let next = escape(d["next"].as_str().unwrap_or("—"));
-            let at_raw = d["at"].as_str().unwrap_or("");
-            let at_short = escape(&fmt_event_clock(at_raw));
-            let act_cls = if action == "rollback" {
-                "audit-action rollback"
-            } else {
-                "audit-action"
-            };
-            let _ = write!(
-                out,
-                r#"<div class="audit-row"><span><span class="{act_cls}">{}</span> {prev} → {next}</span><span title="{}">{at_short}</span></div>"#,
-                escape(action),
-                escape(at_raw)
-            );
-        }
-    }
-
-    out.push_str("</div></section></div></div></div>");
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PolicyApprovalInput {
-    action: String,
-    confirm: bool,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReleaseApprovalInput {
-    id: String,
-    actor: String,
-}
-
-fn handle_policy_approval(path: &Path, input: PolicyApprovalInput) -> Result<Value> {
-    ensure!(path.exists(), "database not initialized");
-    ensure!(input.confirm, "explicit confirmation required");
-    let mut db = core::db(path)?;
-    let transition = match input.action.as_str() {
-        "promote" => core::transition(&mut db, true, true)?,
-        "rollback" => core::transition(&mut db, false, false)?,
-        _ => anyhow::bail!("unsupported approval action"),
-    };
-    core::sync(&mut db)?;
-    let snapshot = snapshot_for(path, "", false)?;
-    Ok(json!({"ok":true,"transition":transition,"snapshot":snapshot}))
-}
-
-fn handle_release_approval(path: &Path, input: ReleaseApprovalInput) -> Result<Value> {
-    ensure!(path.exists(), "database not initialized");
-    let actor = input.actor.trim();
-    ensure!(
-        !actor.is_empty() && actor.len() <= 64,
-        "invalid approval actor"
-    );
-    let db = core::db(path)?;
-    core::release_ledger::approve(&db, &input.id, actor)?;
-    let snapshot = snapshot_for(path, "", false)?;
-    Ok(json!({"ok":true,"id":input.id,"snapshot":snapshot}))
-}
-
-fn render(s: &Value, replay: &Value, lan: bool, after: &str) -> String {
+fn render(
+    s: &Value,
+    report: Option<&board::ProcessingReport>,
+    replay: &Value,
+    lan: bool,
+    after: &str,
+) -> String {
     let esc = |v: &Value| escape(v.as_str().unwrap_or("—"));
     let health = match s["heartbeat"].as_f64() {
         None => ("wait", "起動待ち"),
@@ -1175,9 +1034,9 @@ fn render(s: &Value, replay: &Value, lan: bool, after: &str) -> String {
         _ => ("stale", "更新停止の可能性"),
     };
     let scope_badge = if lan {
-        "LAN / 集計のみ · 読み取り専用"
+        "プロキシ / 集計のみ · 読み取り専用"
     } else {
-        "ローカル / 詳細 · 承認操作可"
+        "ローカル / 詳細 · 読み取り専用"
     };
     let cursor = if after.is_empty() {
         "/".into()
@@ -1218,96 +1077,55 @@ fn render(s: &Value, replay: &Value, lan: bool, after: &str) -> String {
     render_kinetic_flow_svg(&mut out, s, replay, lan);
     out.push_str("</div>");
 
-    render_right_rail(&mut out, s, replay, lan, after);
+    render_right_rail(&mut out, s, report, replay, lan, after);
     out.push_str("</div>");
-
-    if !lan {
-        render_approval_modal(&mut out, s);
-    }
 
     out.push_str(r#"<script src="/dashboard.js" defer></script></body></html>"#);
     out
 }
 
-pub fn dashboard(path: &Path, port: u16, lan_config: Option<(Ipv4Addr, &str)>) -> Result<()> {
-    let scope = lan_config
-        .map(|(ip, cidr)| Lan::parse(ip, cidr))
+pub fn dashboard(
+    path: &Path,
+    port: u16,
+    proxy_config: Option<(&str, &[String], bool)>,
+) -> Result<()> {
+    let proxy = proxy_config
+        .map(|(host, users, oidc)| ProxyView::new(host, users, oidc))
         .transpose()?;
     let replay = core::demo()?;
-    let (server, host) = listen(lan_config.map_or(Ipv4Addr::LOCALHOST, |x| x.0), port)?;
-    let lan = scope.is_some();
-    let origin = format!("http://{host}");
+    let (server, host) = listen(Ipv4Addr::LOCALHOST, port)?;
+    let aggregate = proxy.is_some();
     eprintln!("Factory dashboard listening on http://{host}/");
-    for mut request in server.incoming_requests() {
+    for request in server.incoming_requests() {
         let (url, after) = request
             .url()
             .split_once("?after=")
             .unwrap_or((request.url(), ""));
-        if unique_header(&request, "Host") != Some(host.as_str())
-            || scope.is_some_and(|scope| {
-                !request
-                    .remote_addr()
-                    .is_some_and(|peer| scope.allows(peer.ip()))
-            })
-        {
+        let allowed = match &proxy {
+            Some(proxy) => proxy.allows(&request, &host),
+            None => unique_header(&request, "Host") == Some(host.as_str()),
+        };
+        if !allowed {
             reply(request, 403, "text/plain", "Forbidden".into());
-        } else if !lan
-            && request.method() == &Method::Post
-            && matches!(url, "/api/approve/policy" | "/api/approve/release")
-            && after.is_empty()
-        {
-            let fail = |msg: &str| json!({"ok":false,"error":msg}).to_string();
-            let valid_length = unique_header(&request, "Content-Length")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| (1..=512).contains(&n) && request.body_length() == Some(n));
-            let (status, body) = if unique_header(&request, "Origin") != Some(origin.as_str()) {
-                (403, fail("origin mismatch"))
-            } else if !valid_length {
-                (413, fail("invalid payload size"))
-            } else if !unique_header(&request, "Content-Type").is_some_and(|v| {
-                v.split(';')
-                    .next()
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
-            }) {
-                (415, fail("expected application/json"))
-            } else if !path.exists() {
-                (409, fail("データベースが未初期化です"))
-            } else if url == "/api/approve/policy" {
-                match core::read_json::<PolicyApprovalInput>(request.as_reader(), 512)
-                    .and_then(|input| handle_policy_approval(path, input))
-                {
-                    Ok(v) => (200, v.to_string()),
-                    Err(e) => (422, fail(&e.to_string())),
-                }
-            } else {
-                match core::read_json::<ReleaseApprovalInput>(request.as_reader(), 512)
-                    .and_then(|input| handle_release_approval(path, input))
-                {
-                    Ok(v) => (200, v.to_string()),
-                    Err(e) => (422, fail(&e.to_string())),
-                }
-            };
-            reply(request, status, "application/json", body);
         } else if request.method() != &Method::Get
             || !matches!(url, "/" | "/api/status" | "/dashboard.js")
         {
             reply(request, 404, "text/plain", "Not found".into());
         } else if !after.is_empty()
-            && (lan
-                || url == "/dashboard.js"
-                || after.len() != 64
-                || !after.bytes().all(|b| b.is_ascii_hexdigit()))
+            && (aggregate || after.len() != 64 || !after.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             reply(request, 400, "text/plain", "Invalid cursor".into());
+        } else if request.url() == "/dashboard.js" {
+            reply(request, 200, "application/javascript", SCRIPT.to_owned());
         } else if url == "/dashboard.js" {
-            reply(request, 200, "text/javascript", SCRIPT.into());
+            reply(request, 404, "text/plain", "Not found".into());
         } else {
-            match snapshot_for(path, after, lan) {
-                Ok(state) if url == "/" => {
-                    let body = render(&state, &replay, lan, after);
+            match snapshot_with_report(path, after, aggregate, url == "/") {
+                Ok((state, report)) if url == "/" => {
+                    let body = render(&state, report.as_ref(), &replay, aggregate, after);
                     reply(request, 200, "text/html", body);
                 }
-                Ok(state) => reply(request, 200, "application/json", state.to_string()),
+                Ok((state, _)) => reply(request, 200, "application/json", state.to_string()),
                 Err(_) => reply(
                     request,
                     503,
@@ -1324,150 +1142,103 @@ pub fn dashboard(path: &Path, port: u16, lan_config: Option<(Ipv4Addr, &str)>) -
 mod tests {
     use super::*;
     #[test]
-    fn lan_scope_is_explicit_private_and_subnet_limited() -> Result<()> {
-        let ip = "192.168.1.10".parse()?;
-        let scope = Lan::parse(ip, "192.168.1.0/24")?;
-        assert!(scope.allows("192.168.1.99".parse()?));
-        for peer in ["192.168.2.10", "127.0.0.1", "8.8.8.8", "::1"] {
-            assert!(!scope.allows(peer.parse()?));
-        }
-        for cidr in [
-            "0.0.0.0/0",
-            "192.168.1.7/24",
-            "192.168.2.0/24",
-            "192.168.1.0/33",
-            "192.168.0.0/15",
+    fn proxy_configuration_rejects_wildcards_and_empty_access() {
+        let valid = ["viewer@example.test".to_string()];
+        assert!(ProxyView::new("factory.example.test", &valid, false).is_ok());
+        for host in [
+            "*",
+            "https://factory.example.test",
+            "factory.example.test:443",
+            "100.64.0.1",
+            "factory..test",
         ] {
-            assert!(Lan::parse(ip, cidr).is_err());
+            assert!(ProxyView::new(host, &valid, false).is_err());
         }
-        assert!(Lan::parse(Ipv4Addr::UNSPECIFIED, "192.168.1.0/24").is_err());
-        Ok(())
+        assert!(ProxyView::new("factory.example.test", &[], false).is_err());
+        assert!(ProxyView::new("factory.example.test", &["*".into()], false).is_err());
     }
 
     #[test]
-    fn lan_html_and_status_omit_operational_details() -> Result<()> {
+    fn aggregate_html_and_status_omit_operational_details() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("factory.sqlite");
         core::collect(&mut core::db(&path)?, core::EXAMPLE)?;
         let detail = snapshot_for(&path, "", false)?;
         assert!(detail["issue_items"].is_array());
-        let lan = snapshot_for(&path, "", true)?;
-        assert_eq!(lan["policy"], core::BASE);
-        for key in [
-            "issue_items",
-            "feedback_ports",
-            "events",
-            "next",
-            "approval",
-        ] {
-            assert!(lan.get(key).is_none());
+        let aggregate = snapshot_for(&path, "", true)?;
+        assert_eq!(aggregate["policy"], core::BASE);
+        for key in ["issue_items", "feedback_ports", "events", "next"] {
+            assert!(aggregate.get(key).is_none());
         }
         let replay = core::demo()?;
-        let shown = render(&lan, &replay, true, "");
+        let shown = render(&aggregate, None, &replay, true, "");
         assert!(shown.contains("固定の合成ケース"));
         assert!(shown.contains("2 件改善"));
-        assert!(shown.contains("LAN / 集計のみ"));
-        assert!(shown.contains("隔離境界"));
-        assert!(shown.contains("手動承認バルブ"));
-        assert!(shown.contains("ファクトリーくん"));
-        assert!(shown.contains("duplicate-checkout"));
-        assert!(!shown.contains("approval-modal"));
-        assert!(!shown.contains("open-approval-btn"));
-        assert!(!shown.contains("見学ガイド"));
         assert!(!shown.contains("demo-01"));
         assert!(!shown.contains("根拠イベント"));
-        assert!(!shown.contains("窓口別の報告"));
+        assert!(!shown.contains("処理レポート"));
+        assert!(!shown.contains("承認操作可"));
+        assert!(!shown.contains("open-approval-btn"));
         assert_eq!(snapshot_for(&path, "", true)?["policy"], core::BASE);
         Ok(())
     }
 
     #[test]
-    fn local_html_renders_split_chassis_workbench_approval_modal_and_mascot() -> Result<()> {
+    fn processing_report_shows_empty_message_when_board_has_no_records() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("factory.sqlite");
-        let mut db = core::db(&path)?;
-        core::collect(&mut db, core::EXAMPLE)?;
-        core::sync(&mut db)?;
-        let detail = snapshot_for(&path, "", false)?;
-        assert_eq!(detail["approval"]["can_promote"], true);
-        let replay = core::demo()?;
-        let shown = render(&detail, &replay, false, "");
-        assert!(shown.contains("ローカル / 詳細"));
-        assert!(shown.contains("UNIT-01"));
-        assert!(shown.contains("UNIT-04"));
-        assert!(shown.contains("LAB-A"));
-        assert!(shown.contains("LAB-B"));
-        assert!(shown.contains("ab-sim-lever"));
-        assert!(shown.contains("open-approval-btn"));
-        assert!(shown.contains("approval-modal"));
-        assert!(shown.contains("ファクトリーくん"));
-        assert!(shown.contains("手動承認バルブ"));
-        assert!(!shown.contains("見学ガイド"));
-        assert!(!shown.contains("工場見学ツアー"));
-        assert!(shown.contains("製品ライン"));
-        assert!(shown.contains("工場自身の改善"));
-        assert!(shown.contains("duplicate-checkout"));
-        assert!(shown.contains("duplicate-import"));
-        assert!(shown.contains("ローカル Issue"));
-        assert!(shown.contains("窓口別の報告"));
-        assert!(shown.contains("最近の実行イベント"));
-        assert!(shown.contains("demo-01"));
-        assert!(shown.contains("repeated-press"));
+        let _ = core::db(&path)?;
+        let (state, report) = snapshot_with_report(&path, "", false, true)?;
+        assert!(report.is_none());
+        let html = render(&state, report.as_ref(), &core::demo()?, false, "");
+        assert!(html.contains("処理レポート"));
+        assert!(html.contains("まだ処理記録がありません"));
+        assert!(!html.contains("学んだルール"));
+        assert!(html.contains("STATION INSPECTOR"));
         Ok(())
     }
 
     #[test]
-    fn local_policy_approval_promotes_syncs_and_rolls_back_with_audit() -> Result<()> {
+    fn processing_report_selects_last_imported_run_without_details() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("factory.sqlite");
-        let mut db = core::db(&path)?;
-        core::collect(&mut db, core::EXAMPLE)?;
-        core::sync(&mut db)?;
-
-        // Reject unconfirmed approval
-        assert!(
-            handle_policy_approval(
-                &path,
-                PolicyApprovalInput {
-                    action: "promote".into(),
-                    confirm: false,
-                },
-            )
-            .is_err()
-        );
-
-        // Promote with explicit confirmation
-        let promoted = handle_policy_approval(
-            &path,
-            PolicyApprovalInput {
-                action: "promote".into(),
-                confirm: true,
-            },
-        )?;
-        assert_eq!(promoted["ok"], true);
-        assert_eq!(promoted["snapshot"]["policy"], core::NEXT);
-        assert_eq!(promoted["snapshot"]["approval"]["can_rollback"], true);
-        assert_eq!(promoted["snapshot"]["approval"]["can_promote"], false);
+        let feed = dir.path().join("events.jsonl");
+        let mut c = core::db(&path)?;
+        for (run, date, count) in [
+            ("run-newer", "2026-12-12", 1),
+            ("run-imported", "2026-12-10", 30),
+        ] {
+            let log = (0..count)
+                .map(|idx| {
+                    json!({
+                        "ts": format!("{date}T09:00:{idx:02}Z"),
+                        "event": if idx == 0 { "run_start" } else { "lane_done" },
+                        "learned_rule": "synthetic-private-rule"
+                    })
+                    .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&feed, format!("{log}\n"))?;
+            assert_eq!(board::import(&mut c, &feed, Some(run))?["imported"], count);
+        }
+        let (state, report) = snapshot_with_report(&path, "", false, true)?;
+        let report = report.expect("last imported run report");
+        assert_eq!(state["board_total"], 31);
+        assert_eq!(report.run, "run-imported");
+        assert_eq!(report.event_total, 30);
+        assert_eq!(report.last_event, "lane_done");
+        assert_eq!(report.started_at, "2026-12-10T09:00:00+00:00");
         assert_eq!(
-            promoted["snapshot"]["approval"]["decisions"][0]["action"],
-            "promote"
+            report.event_counts,
+            vec![("run_start".into(), 1), ("lane_done".into(), 29)]
         );
-
-        // Rollback cleanly
-        let rolled = handle_policy_approval(
-            &path,
-            PolicyApprovalInput {
-                action: "rollback".into(),
-                confirm: true,
-            },
-        )?;
-        assert_eq!(rolled["ok"], true);
-        assert_eq!(rolled["snapshot"]["policy"], core::BASE);
-        assert_eq!(rolled["snapshot"]["approval"]["can_promote"], true);
-        assert_eq!(
-            rolled["snapshot"]["approval"]["decisions"][0]["action"],
-            "rollback"
-        );
+        let html = render(&state, Some(&report), &core::demo()?, false, "");
+        assert!(html.contains("最後に取り込んだ Run"));
+        assert!(html.contains("<strong>30</strong> 件"));
+        assert!(!html.contains("synthetic-private-rule"));
+        assert!(snapshot_with_report(&path, "", true, true)?.1.is_none());
+        assert!(snapshot_with_report(&path, "", false, false)?.1.is_none());
         Ok(())
     }
 }

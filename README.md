@@ -4,6 +4,8 @@
 
 ## ローカルで試す
 
+動作確認の対象は **Ubuntu 24.04（x86_64）** と **macOS 15（Apple Silicon）** です。Macではローカルでソースからビルドして起動します。VMでの `systemd` 常駐・認証プロキシの運用と、GitHub Releases向けのビルド済み配布物は、引き続きLinux向けです。
+
 Rust stable と C コンパイラ（同梱 SQLite のビルド用）が必要です。実行時に Python やモデルの API キーは要りません。
 
 ```sh
@@ -25,8 +27,9 @@ cargo run --locked -- dashboard
 
 - [製品デモ](http://127.0.0.1:8790/)で保存・書き出しの困りごとを選んで送ります。
 - [ダッシュボード](http://127.0.0.1:8787/)で稼働、分類待ち、Swarmのボード取り込み、Dreamingを確認できます。画面を更新すると分類待ち候補と根拠IDが見えます（50件ずつ）。RSI欄の固定リプレイは実データと混ざりません。
-- 既存サイトに埋め込むブラウザSDKとサーバー受け口は [観測キットの導入手順](docs/integration.md)、専用VMでの常駐は [運用ガイド](docs/vm.md) を参照。報告デモ・詳細画面はループバック限定です。VM側でLAN閲覧を有効にすると、集計画面だけを指定サブネットに共有できます。
+- 既存サイトに埋め込むブラウザSDKとサーバー受け口は [観測キットの導入手順](docs/integration.md)、専用VMでの常駐は [運用ガイド](docs/vm.md) を参照。報告デモ・詳細画面はループバック限定です。別端末で見る集計画面は、Tailscale Serve など管理者が設定した認証プロキシに限ります。
 
+- [エージェントテスター](docs/agent-tester.md) は隔離したサンプル画面を操作し、人の報告とは別の調査キューに結果を返します。
 - テスターは報告デモの「短時間収録」から、ローカルデモで、選んだテストタブと任意のマイクを確認できます。認証済みのテスター画面では、一時受付からIssue候補までを接続できます。詳細は [テスター収録の範囲と保存期間](docs/tester-capture.md)。
 
 ## 製品ループと工場ループ
@@ -34,7 +37,7 @@ cargo run --locked -- dashboard
 | 工程 | この版で動くこと |
 | --- | --- |
 | 収集・Issue | JSONLまたは報告窓口。イベントの重複を排除し、根拠付きのローカル候補を作成。操作シグナルは製品の不具合と区別 |
-| 分類 | 難易度・脅威度・重要度を別々に扱うRustの `DecisionModel`。根拠不足は未判定 |
+| 分類 | 難易度・脅威度・重要度を別々に扱うRustの `DecisionModel`。根拠不足は未判定。明示設定した場合だけ、Issue一覧へ実モデルの助言を表示（キューは変更しない） |
 | Swarm・マージ | 信頼済みのローカル Swarm Harness で読み取り専用ドライラン、外部で作られたログを共有ボードに取り込み。マージ可否は判定のみ |
 | リリース | マージとは別に、同一リビジョン・スモークテスト・戻し先・承認を確認する判定のみ |
 | 監査・RSI | 分類漏れの候補を別の固定評価セットにかけ、承認後に切り替え・ロールバック。Dreaming の合成実験は製品報告と分離 |
@@ -50,6 +53,11 @@ cargo run --locked -- issues
 ```
 
 `collect` は `event_id`、`source`、`area`、`code` の記号だけを受け付けます。入力履歴、個人情報、生ログは送らないでください。既存の Python 版 SQLite は直接開かず、この版の新しいDBを使います。
+
+### オプトインのディシジョンモデル
+
+通常の `issues` はオフラインです。必要なときだけ、実モデルによる分類を
+Issue一覧の `advisory` に追加できます。[設定と入出力の境界](docs/decision-model.md)
 
 ### Swarm Harness
 
@@ -71,11 +79,18 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --locked
 cargo test --locked
-node --test tests/*.test.mjs  # ブラウザ用JSアダプタのみ
+node --test tests/*.test.mjs
+node tests/observation-smoke.mjs
+bash tests/pilot-service-smoke.sh "$PWD/target/debug/factory"
+python3 tests/release-workflow-smoke.py
 ```
+
+上記は両OSのCIで実行します。スモークテストには Git、Node.js、Python 3、`jq`、`shasum` が必要です。認証プロキシの HTTP 境界テストも両OSで実行します。
 
 ## 報告から修正・検証・マージまで
 
 `cargo run --locked -- swarm-demo` で、報告を起点に差し戻しと修正を経て一時Gitリポジトリへマージする縦切りを確認できます。[実行・監査・リリース](docs/factory-execution.md)
 
 `pilot-serve` は固定サンプルを自動で拾い、検証・ローカルマージ・時間枠ごとのステージングまで実行します。GitHub Actions では、**Build Factory release candidate** と所有者専用の **Publish tested Factory release** を分け、 Factory 自体の検証済みバイナリを GitHub Releases に配布する別経路です。[ローカル実行と公開の手順](docs/factory-execution.md)
+
+実モデルの接続、疎通確認、サンプルの検証配布は [モデルを切り替えて接続する](docs/factory-execution.md#モデルを切り替えて接続する) を参照してください。

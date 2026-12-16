@@ -1,8 +1,10 @@
 //! Public Factory API. Keep the CLI, adapters and daemon independent of module layout.
 mod decision;
+mod decision_remote;
 mod events;
 pub mod governance;
 mod inbox;
+mod model_worker;
 pub mod personas;
 pub mod pilot;
 pub mod pilot_ops;
@@ -17,6 +19,7 @@ pub mod work_orders;
 pub use decision::{
     Baseline, Decision, DecisionModel, Difficulty, Level, MergeCheck, ReleaseCheck,
 };
+pub use decision_remote::{AdvisoryTriage, JsonDecisionPort};
 pub use events::{Event, bounded_line, collect, put, read_json};
 pub use inbox::{issues, sync};
 pub use rsi::{dream, evaluate, transition};

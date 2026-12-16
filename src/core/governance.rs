@@ -125,6 +125,9 @@ fn valid_path(path: &str) -> bool {
 /// Product owners add nonstandard paths in their protected configuration.
 fn control_path(path: &str) -> bool {
     let lowercase = path.to_ascii_lowercase();
+    if lowercase == "runtime/pi" || lowercase.starts_with("runtime/pi/") {
+        return true;
+    }
     lowercase.split('/').any(|part| {
         matches!(
             part,
@@ -149,6 +152,8 @@ fn control_path(path: &str) -> bool {
                 | "work_orders.rs"
                 | "pilot.rs"
                 | "pilot_worker.rs"
+                | "model_worker.rs"
+                | "decision_remote.rs"
                 | "workers"
                 | "swarm_demo.rs"
                 | "main.rs"
@@ -367,6 +372,9 @@ mod tests {
             ".github/workflows/ci.yml",
             "deploy/service",
             "src/core/work_orders.rs",
+            "src/core/model_worker.rs",
+            "src/core/decision_remote.rs",
+            "runtime/pi/package-lock.json",
             "src/core/governance.rs",
             "src/permissions.rs",
             "src/monitor.rs",

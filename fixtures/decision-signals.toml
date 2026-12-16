@@ -1,0 +1,10 @@
+# Demo mapping. Map static names, never user text or identifiers.
+[[signal]]
+area = "checkout"
+code = "request-timeout"
+symptom = "request-timeout"
+
+[[signal]]
+area = "checkout"
+code = "network-timeout"
+symptom = "request-timeout"

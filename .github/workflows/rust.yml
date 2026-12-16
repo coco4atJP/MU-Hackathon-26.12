@@ -16,7 +16,11 @@ concurrency:
 
 jobs:
   checks:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -36,13 +40,15 @@ jobs:
         run: node --test tests/*.test.mjs
       - name: Verify unattended staging and restart
         run: bash tests/pilot-service-smoke.sh "$PWD/target/debug/factory"
+      - name: Verify model endpoint contract and pilot staging
+        run: python3 tests/model-pilot-smoke.py "$PWD/target/debug/factory"
+      - name: Verify advisory decision model at the inbox
+        run: python3 tests/decision-model-smoke.py "$PWD/target/debug/factory"
+      - name: Verify external Swarm Harness contract
+        run: python3 tests/swarm-model-smoke.py "$PWD/target/debug/factory"
+      - name: Verify pinned Pi upgrade staging
+        run: python3 tests/pi-runtime-smoke.py
       - name: Verify production release command against offline fixtures
         run: python3 tests/release-workflow-smoke.py
       - name: Verify existing product integration
         run: node tests/observation-smoke.mjs
-      - name: Verify LAN dashboard boundaries
-        run: |
-          sudo ip address add 192.168.42.20/32 dev lo
-          sudo ip address add 192.168.42.21/32 dev lo
-          sudo ip address add 192.168.43.21/32 dev lo
-          bash tests/lan-smoke.sh

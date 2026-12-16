@@ -56,10 +56,32 @@ fn request(
     origin: Option<&str>,
     body: &str,
 ) -> Option<(u16, String)> {
+    send_request(
+        port,
+        method,
+        path,
+        &format!("127.0.0.1:{port}"),
+        &[],
+        origin,
+        body,
+    )
+}
+
+fn send_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    host: &str,
+    headers: &[(&str, &str)],
+    origin: Option<&str>,
+    body: &str,
+) -> Option<(u16, String)> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    let mut req =
-        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    for (key, value) in headers {
+        req += &format!("{key}: {value}\r\n");
+    }
     if let Some(origin) = origin {
         req += &format!("Origin: {origin}\r\n");
     }
@@ -87,7 +109,7 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
     std::fs::create_dir_all(&run).unwrap();
     std::fs::write(
         run.join("board.jsonl"),
-        "{\"ts\":\"2026-12-12T09:00:00Z\",\"event\":\"run_start\"}\n",
+        "{\"ts\":\"2026-12-12T09:00:00Z\",\"event\":\"run_start\",\"learned_rule\":\"synthetic-private-rule\"}\n",
     )
     .unwrap();
     let daemon = Service::start(
@@ -208,12 +230,34 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
     assert!(html.contains("常駐中"));
     assert!(html.contains("固定の合成ケース"));
     assert!(html.contains("2 件改善"));
+    assert!(html.contains("処理レポート"));
+    assert!(html.contains("run-demo"));
+    assert!(!html.contains("学んだルール"));
+    assert!(!html.contains("synthetic-private-rule"));
+    assert!(visible.get("processing_report").is_none());
     assert_eq!(visible["policy"], "exact-v1");
     assert_eq!(visible["feedback_total"], 1);
     assert_eq!(
         request(dash.1, "POST", "/api/status", None, "").unwrap().0,
         404
     );
+    assert!(html.contains("STATION INSPECTOR"));
+    assert!(html.contains("ローカル / 詳細 · 読み取り専用"));
+    assert!(html.contains(r#"<script src="/dashboard.js" defer>"#));
+    assert!(!html.contains("open-approval-btn"));
+    let (code, script) = request(dash.1, "GET", "/dashboard.js", None, "").unwrap();
+    assert_eq!(code, 200);
+    assert!(script.contains("applySnapshot"));
+    assert!(!script.contains("/api/approve/"));
+    for path in [
+        "/api/approve/policy",
+        "/api/approve/release",
+        "/dashboard.js",
+    ] {
+        assert_eq!(request(dash.1, "POST", path, None, "{}").unwrap().0, 404);
+    }
+    assert_proxy_dashboard(&db, false);
+    assert_proxy_dashboard(&db, true);
     drop(daemon);
     let _restart = Service::start(
         &db,
@@ -231,4 +275,76 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
     });
     assert_eq!(newer["events"].as_array().unwrap().len(), 1);
     assert_eq!(newer["feedback_ports"]["save"], 1);
+}
+
+fn assert_proxy_dashboard(db: &Path, oidc: bool) {
+    let host = "factory.example.test";
+    let user = "alice@example.test";
+    let mut args = vec!["dashboard", "--proxy-host", host, "--proxy-user", user];
+    let expected = if oidc {
+        args.push("--proxy-oidc");
+        "Factory-Verified-User"
+    } else {
+        "Tailscale-User-Login"
+    };
+    let wrong_header = if oidc {
+        "Tailscale-User-Login"
+    } else {
+        "Factory-Verified-User"
+    };
+    let proxy = Service::start(db, &args, true);
+    let get = |path, host, headers: &[(&str, &str)]| {
+        send_request(proxy.1, "GET", path, host, headers, None, "")
+    };
+    assert_eq!(eventually(|| get("/", host, &[])).0, 403);
+    for path in ["/", "/api/status", "/dashboard.js"] {
+        for denied in [
+            vec![],
+            vec![(expected, "bob@example.test")],
+            vec![(wrong_header, user)],
+            vec![(expected, user), (expected, user)],
+        ] {
+            assert_eq!(get(path, host, &denied).unwrap().0, 403);
+        }
+        assert_eq!(
+            get(path, "other.example.test", &[(expected, user)])
+                .unwrap()
+                .0,
+            403
+        );
+    }
+    let authorized = [(expected, user)];
+    let (code, status) = get("/api/status", host, &authorized).unwrap();
+    assert_eq!(code, 200);
+    let status: Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["feedback_total"], 1);
+    for name in ["issue_items", "events", "feedback_ports", "next"] {
+        assert!(status.get(name).is_none());
+    }
+    let (code, html) = get("/", host, &authorized).unwrap();
+    assert_eq!(code, 200);
+    assert!(html.contains("プロキシ / 集計のみ"));
+    assert!(!html.contains("save-failed"));
+    assert!(!html.contains("処理レポート"));
+    assert!(!html.contains("run-demo"));
+    assert_eq!(get("/dashboard.js", host, &authorized).unwrap().0, 200);
+    for path in ["/api/approve/policy", "/api/approve/release"] {
+        assert_eq!(
+            send_request(proxy.1, "POST", path, host, &authorized, None, "{}")
+                .unwrap()
+                .0,
+            404
+        );
+    }
+    assert_eq!(get("/?after=01", host, &authorized).unwrap().0, 400);
+    assert_eq!(
+        get("/tester-capture.mjs", host, &authorized).unwrap().0,
+        404
+    );
+    assert_eq!(
+        send_request(proxy.1, "POST", "/api/status", host, &authorized, None, "")
+            .unwrap()
+            .0,
+        404
+    );
 }
