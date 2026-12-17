@@ -35,3 +35,5 @@ DBが必要な変更は、旧データを残す方針と巻き戻し方法をPR�
 | Issue候補の継続管理 | `src/core/inbox.rs` |
 | RSIの評価と承認、Dreaming | `src/core/rsi.rs`、評価入力は `fixtures/eval.json` |
 | ローカル監視・サンプル画面 | `src/runtime.rs`、`src/http.rs`、Swarmログは `src/board.rs` |
+| ダッシュボード画面・処理レポート | `src/http/dashboard.rs`、`src/http/dashboard.js`、`src/http/dashboard.css` |
+| 自己改善サイクル・掲示板運用 | `src/core/cycle.rs`、`src/core/cycle/board.rs` |
