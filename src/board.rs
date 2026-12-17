@@ -398,4 +398,45 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn last_imported_run_report_uses_last_row_of_latest_run_across_multiple_runs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let c = core::db(&dir.path().join("factory.sqlite"))?;
+        for (run, pos, at, event) in [
+            ("run-alpha", 1, "2026-12-10T09:00:00Z", "run_start"),
+            ("run-alpha", 2, "2026-12-10T09:01:00Z", "lane_done"),
+            ("run-beta", 1, "2026-12-12T12:00:00Z", "run_start"),
+            ("run-beta", 2, "2026-12-12T12:01:00Z", "verdict"),
+            ("run-beta", 3, "2026-12-12T12:02:00Z", "run_end"),
+        ] {
+            c.execute(
+                "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+                params![run, "harness", pos, at, event, "{}"],
+            )?;
+        }
+        let report = last_imported_run_report(&c)?.expect("latest run report");
+        assert_eq!(report.run, "run-beta");
+        assert_eq!(report.event_total, 3);
+        assert_eq!(report.last_event, "run_end");
+        assert_eq!(report.last_at, "2026-12-12T12:02:00Z");
+
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            params![
+                "run-alpha",
+                "harness",
+                3,
+                "2026-12-10T09:02:00Z",
+                "merged",
+                "{}"
+            ],
+        )?;
+        let report = last_imported_run_report(&c)?.expect("updated latest run report");
+        assert_eq!(report.run, "run-alpha");
+        assert_eq!(report.event_total, 3);
+        assert_eq!(report.last_event, "merged");
+        assert_eq!(report.last_at, "2026-12-10T09:02:00Z");
+        Ok(())
+    }
 }
