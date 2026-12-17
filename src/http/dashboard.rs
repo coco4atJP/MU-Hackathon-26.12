@@ -71,7 +71,7 @@ impl<'a> ProxyView<'a> {
 
 fn render_processing_report(out: &mut String, report: Option<&board::ProcessingReport>) {
     out.push_str(
-        "<section aria-labelledby=\"processing-report\" class=\"report\"><div class=\"sectionhead\"><h2 id=\"processing-report\">処理レポート</h2><span>最後に取り込んだ Run</span></div><div id=\"processing-report-body\">",
+        "<section aria-labelledby=\"processing-report\" role=\"region\" class=\"report\"><div class=\"sectionhead\"><h2 id=\"processing-report\">処理レポート</h2><span>最後に取り込んだ Run</span></div><div id=\"processing-report-body\" aria-live=\"polite\" aria-atomic=\"true\">",
     );
     let Some(report) = report else {
         out.push_str("<p class=\"report-empty\">まだ処理記録がありません</p></div></section>");
@@ -79,11 +79,11 @@ fn render_processing_report(out: &mut String, report: Option<&board::ProcessingR
     };
     let _ = write!(
         out,
-        "<dl class=\"report-grid\"><div><dt>Run ID</dt><dd><code>{}</code></dd></div>\
+        "<dl class=\"report-grid\" aria-label=\"処理レポートの詳細\"><div><dt>Run ID</dt><dd><code>{}</code></dd></div>\
          <div><dt>開始・初回記録</dt><dd><time>{}</time></dd></div>\
          <div><dt>イベント総数</dt><dd><strong>{}</strong> 件</dd></div>\
          <div><dt>最後に取り込んだイベント</dt><dd><code>{}</code> <time>{}</time></dd></div>\
-         <div class=\"report-wide\"><dt>イベント別件数</dt><dd><ul class=\"report-counts\">",
+         <div class=\"report-wide\"><dt>イベント別件数</dt><dd><ul class=\"report-counts\" aria-label=\"イベント別件数\">",
         escape(&report.run),
         escape(&report.started_at),
         report.event_total,
@@ -1447,6 +1447,36 @@ mod tests {
                 .find("</text>")
                 .context("missing kpi-queue end")?;
         assert_eq!(&html[open + 1..close], "1");
+        Ok(())
+    }
+
+    #[test]
+    fn processing_report_includes_accessibility_attributes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let c = core::db(&path)?;
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![
+                "run-a11y",
+                "harness",
+                1,
+                "2026-12-12T09:00:00Z",
+                "run_start",
+                "{}",
+            ],
+        )?;
+        let (state, report) = snapshot_with_report(&path, "", false, true)?;
+        let report = report.expect("processing report for a11y test");
+        let html = render(&state, Some(&report), &core::demo()?, false, "");
+        assert!(html.contains(
+            "<section aria-labelledby=\"processing-report\" role=\"region\" class=\"report\">"
+        ));
+        assert!(html.contains(
+            "<div id=\"processing-report-body\" aria-live=\"polite\" aria-atomic=\"true\">"
+        ));
+        assert!(html.contains("<dl class=\"report-grid\" aria-label=\"処理レポートの詳細\">"));
+        assert!(html.contains("<ul class=\"report-counts\" aria-label=\"イベント別件数\">"));
         Ok(())
     }
 }

@@ -438,6 +438,7 @@
     }
 
     const grid = make("dl", "report-grid");
+    grid.setAttribute("aria-label", "処理レポートの詳細");
     const addRow = (label, value, wide = false) => {
       const row = make("div", wide ? "report-wide" : "");
       row.append(make("dt", "", label), value);
@@ -467,6 +468,7 @@
 
     const counts = make("dd");
     const list = make("ul", "report-counts");
+    list.setAttribute("aria-label", "イベント別件数");
     for (const item of Array.isArray(report.event_counts) ? report.event_counts : []) {
       if (!Array.isArray(item) || item.length < 2) continue;
       const li = make("li");
