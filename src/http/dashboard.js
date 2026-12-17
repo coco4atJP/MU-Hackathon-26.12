@@ -1,6 +1,6 @@
 (() => {
   const SVG_NS = "http://www.w3.org/2000/svg";
-  const CHEERS = ["稼働OK!", "ヨシ!", "隔離バッチリ!", "異常なし!", "寝てないよ!", "おまかせ!"];
+  const CHEERS = ["ヨシ!", "確認中!", "おまかせ!"];
 
   const state = {
     tab: document.documentElement.dataset.lan === "true" ? "rsi" : "issues",
@@ -260,11 +260,10 @@
   function updateBeltCapsules(items) {
     if (isLan) return;
     const list = Array.isArray(items) ? items : [];
-    const fallback = ["save-failed", "request-timeout", "repeated-press"];
     for (let i = 0; i < 3; i += 1) {
       const el = $(`capsule-label-${i}`);
       if (!el) continue;
-      const code = list[i] && typeof list[i].code === "string" ? list[i].code : fallback[i];
+      const code = list[i] && typeof list[i].code === "string" ? list[i].code : "—";
       el.textContent = code.length > 15 ? code.slice(0, 14) + "…" : code;
     }
   }
@@ -498,6 +497,96 @@
     }
   }
 
+  function renderBoard(board) {
+    const panel = $("cycle-board");
+    if (!panel) return;
+    panel.hidden = !board;
+    if (!board) return;
+
+    const departments = { engineering: "開発", testing: "テスト", feedback: "フィードバック" };
+    const states = { open: "募集中", claimed: "予約済", running: "実行中", waiting: "承認待ち" };
+    const actions = {
+      posted: "掲載", claimed: "予約", released: "予約解除", expired: "期限切れ",
+      started: "開始", waiting: "承認待ち", finished: "終了", ineligible: "担当変更",
+      withdrawn: "取下げ", handoff: "引き継ぎ",
+    };
+    const make = (tag, text) => {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      return el;
+    };
+    const counts = $("board-counts");
+    const totals = { open: 0, claimed: 0, running: 0, waiting: 0 };
+    counts.replaceChildren();
+    for (const [dept, label] of Object.entries(departments)) {
+      const row = document.createElement("tr");
+      const name = make("th", label);
+      name.scope = "row";
+      row.append(name);
+      for (const status of Object.keys(states)) {
+        const n = board.departments[dept][status];
+        const cell = make("td", n);
+        cell.dataset.state = status;
+        if (n) cell.className = "has-work";
+        totals[status] += n;
+        row.append(cell);
+      }
+      counts.append(row);
+    }
+    $("board-total").textContent = `未完了 ${board.total} 件`;
+    $("events-count").textContent = String(board.total);
+    $("swarm-label").textContent = "掲示板・未完了";
+    $("kpi-swarm").textContent = String(board.total);
+    $("sub-wo").textContent = `募集 ${totals.open}`;
+    $("sub-verified").textContent = `実行 ${totals.running}`;
+    $("sub-err").textContent = `予約 ${totals.claimed} · 承認待 ${totals.waiting}`;
+    $("sub-err").setAttribute("fill", totals.waiting ? "#932400" : "#4a515c");
+    const targets = { feedback: "探索", swarm: "担当", topology: "組織", factory: "Factory" };
+    const pending = Object.keys(targets)
+      .filter((target) => board.approvals[target] > 0)
+      .map((target) => `${targets[target]} ${board.approvals[target]}件`);
+    $("board-approvals").hidden = !pending.length;
+    $("board-approvals").textContent = `自己改善の承認待ち　${pending.join(" · ")}`;
+
+    const active = $("board-active");
+    active.replaceChildren();
+    $("board-active-heading").hidden = !board.total;
+    $("board-active-heading").textContent = board.total > board.active.length
+      ? `未完了の作業（最新${board.active.length}件）` : "未完了の作業";
+    for (const job of board.active) {
+      const row = document.createElement("li");
+      const meta = document.createElement("div");
+      const title = `${departments[job.department]} · ${job.owner || "未割当"}`;
+      const id = `#${job.id || "—"} · ${job.attempt}回目`;
+      const expires = job.state === "claimed" ? ` · 期限 ${formatUtcShort(job.expires_at)}` : "";
+      meta.append(make("strong", title));
+      if (job.issue) meta.append(make("small", job.issue));
+      meta.append(make("small", id + expires));
+      const badge = make("span", states[job.state]);
+      badge.dataset.state = job.state;
+      row.append(meta, badge);
+      active.append(row);
+    }
+    const events = $("board-events");
+    events.replaceChildren();
+    for (const event of board.recent) {
+      const row = document.createElement("li");
+      const time = make("time", formatUtcShort(event.at));
+      time.title = formatUtcFull(event.at);
+      const agent = event.owner ? ` · ${event.owner}` : "";
+      const label = `${departments[event.department]}${agent}`;
+      const meta = document.createElement("div");
+      meta.append(make("strong", label), make("small", `#${event.id || "—"}`));
+      row.append(time, meta, make("span", actions[event.event]));
+      events.append(row);
+    }
+    if (!board.recent.length) events.append(make("li", "まだ記録がありません"));
+    const last = board.recent[0];
+    $("latest-ticker").textContent = last
+      ? `${formatUtcShort(last.at)} ${departments[last.department]} · ${last.owner || "—"} · ${actions[last.event]}`
+      : "掲示板の更新待ち";
+  }
+
   function renderCycle(cycle) {
     const strip = $("cycle-status");
     if (!strip) return;
@@ -511,8 +600,10 @@
     strip.dataset.state = cycle.state;
     $("cycle-state").textContent = labels[cycle.state];
     $("cycle-at").textContent = `最終記録 ${formatUtcFull(cycle.at)}`;
+    $("cycle-point").textContent = cycle.point || "—";
+    $("cycle-permit").textContent = cycle.permitted == null ? "記録なし" : cycle.permitted ? "許可" : "停止";
     for (const field of strip.querySelectorAll("[data-cycle]")) {
-      field.textContent = String(cycle[field.dataset.cycle]);
+      field.textContent = String(cycle[field.dataset.cycle] ?? "—");
     }
     strip.hidden = false;
   }
@@ -528,7 +619,7 @@
         const age = Date.now() / 1000 - hb;
         if (age >= 0 && age <= 30) {
           cls = "live";
-          text = "常駐中";
+          text = s.cycle ? "記録更新" : "常駐中";
         } else {
           cls = "stale";
           text = "更新停止の可能性";
@@ -565,6 +656,7 @@
     if (subInv) subInv.textContent = String(investigate);
 
     const kpiSwarm = $("kpi-swarm");
+    $("swarm-label").textContent = "検査・組立 Swarm";
     if (kpiSwarm) kpiSwarm.textContent = String(s.board_total ?? 0);
     const woTotal = Number((s.work_orders && s.work_orders.total) || 0);
     const woVerified = Number((s.work_orders && s.work_orders.verified) || 0);
@@ -574,7 +666,10 @@
     const verEl = $("sub-verified");
     if (verEl) verEl.textContent = `✓ 検証済 ${woVerified}`;
     const errEl = $("sub-err");
-    if (errEl) errEl.textContent = `エラー ${importErrs}`;
+    if (errEl) {
+      errEl.textContent = `エラー ${importErrs}`;
+      errEl.setAttribute("fill", importErrs > 0 ? "#ff4d1a" : "#4a515c");
+    }
 
     const kpiRelease = $("kpi-release");
     if (kpiRelease) {
@@ -596,6 +691,7 @@
       updateBeltCapsules(s.issue_items);
       renderIssues(s.issue_items);
       renderEvents(s.events);
+      renderBoard(s.cycle_board);
       if (Object.prototype.hasOwnProperty.call(s, "processing_report")) {
         renderProcessingReport(s.processing_report);
       }
@@ -613,13 +709,13 @@
         ? `/api/status?after=${encodeURIComponent(afterCursor)}`
         : "/api/status";
       const res = await fetch(url, { cache: "no-store" });
-      if (res.ok) {
-        const data = await res.json();
-        applySnapshot(data);
-        if (fromClick) reactMascot("更新ヨシ!", true);
-      }
+      if (!res.ok) throw new Error("snapshot unavailable");
+      applySnapshot(await res.json());
+      if (fromClick) reactMascot("更新ヨシ!", true);
     } catch (_) {
-      // Keep last rendered state when offline or restarting.
+      // Preserve the dated record, but do not present an old poll as fresh.
+      $("health-rack").className = "status-chip stale";
+      $("health-label").textContent = "更新失敗";
     } finally {
       state.loading = false;
       if (btn) btn.classList.remove("is-loading");
@@ -710,7 +806,7 @@
         );
       } else if (target === "swarm" && !isLan) {
         switchTab("swarm");
-        reactMascot("Swarm稼働中!", true);
+        reactMascot("掲示板を確認!", true);
       } else {
         switchTab("rsi");
         reactMascot("隔離ラボ確認!", true);
@@ -773,6 +869,13 @@
       state.autoRefresh = !state.autoRefresh;
       syncAutoRefresh();
     });
+  }
+  const panel = $("cycle-board");
+  if (!isLan && panel) {
+    const board = JSON.parse(panel.dataset.initial);
+    delete panel.dataset.initial;
+    renderBoard(board);
+    if (board && !afterCursor) state.tab = "swarm";
   }
   applySimMode("after", false);
   syncAnimationToggle();

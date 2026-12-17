@@ -26,3 +26,12 @@ CREATE TABLE IF NOT EXISTS cycle_designs(
     id TEXT PRIMARY KEY,probe TEXT NOT NULL,evidence TEXT NOT NULL,prior TEXT NOT NULL,
     proposed TEXT,at INTEGER NOT NULL,tries INTEGER NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS cycle_sources(
+    evidence TEXT PRIMARY KEY,tries INTEGER NOT NULL,source TEXT,at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cycle_source_cutoff(id INTEGER PRIMARY KEY CHECK(id=1),seq INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS cycle_checkpoints(
+    id INTEGER PRIMARY KEY,at INTEGER NOT NULL,point TEXT NOT NULL,
+    permitted INTEGER NOT NULL CHECK(permitted IN(0,1)),snapshot TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS cycle_checkpoints_at ON cycle_checkpoints(at);

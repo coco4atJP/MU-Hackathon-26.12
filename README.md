@@ -2,7 +2,45 @@
 
 動いている製品へのフィードバックで製品を改善し、開発工程の失敗からは **工場の改善方法そのもの** を改善する。ハッカソン版は [Software RSI Factory の既存実装](https://github.com/coco4atJP/software-rsi-factory/commit/50239e49faa142b0e37c2829e7aecf20437dc8d3) を Rust 2024 に移植したものです。
 
-## 自己改善を一周させる
+## 掲示板から仕事を取り、工場そのものを改修する
+
+Swarm の中でテスト部署が問題を見つけ、開発担当が [掲示板](docs/board.md) から Issue を引き受けます。フィードバック部署が差し戻しや再発を次の改善に使います。監視と独立監査は Swarm の外で動作します。
+
+```mermaid
+flowchart TD
+    subgraph Swarm
+        T[テスト部署] --> B[Issue 掲示板]
+        B --> D[開発担当]
+        D --> V[テストとレビュー]
+        V --> F[フィードバック部署]
+        F --> R[組織とスケジューラの改修案]
+        F --> B
+    end
+    A[独立監査] --> M[高速監視]
+    M --> G[採用判定]
+    H[管理者] --> G
+    R --> G
+    V --> G
+    G --> P[製品の統合ブランチ]
+    P --> T
+    G --> S[検証済みの部署と Rust 関数]
+    S --> B
+    S --> T
+```
+
+Linux または macOS で Rust stable、C コンパイラ、Python 3、Git、Node.js 22.2 以降を使います。
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --locked
+python3 examples/closed-loop/evolution.py
+```
+
+[デモと実運用の設定](docs/source.md)では、ノートの下書き消失をきっかけに [部署を再編](docs/topology.md) し、仕事の選び方を決める Rust ソースを再コンパイルします。固定候補と模擬承認を使い、再発時の修正、監査停止、コードの撤回まで実行します。API キーは不要です。
+
+[独立監査](docs/audit.md)では監視と監査を別プロセスで運用します。監査規則を変更対象から外し、権限と承認の性質を [Lean で検証](docs/proofs.md) します。
+
+## 基本の自己改善を一周させる
 
 Rust stable、C コンパイラ、Git、Python 3 があれば、モデルの API キーなしで試せます。
 
@@ -57,7 +95,7 @@ cargo run --locked -- dashboard
 | 分類 | 難易度・脅威度・重要度を別々に扱うRustの `DecisionModel`。根拠不足は未判定。明示設定した場合だけ、System OneモデルでIssue一覧の助言表示または `serve` の受信箱トリアージを実行 |
 | Swarm・マージ | `cycle` では実装担当の交代、独立テスト、任意のレビュー、監視承認後にローカルの専用ブランチを更新。外部 Harness のボード取り込みも利用可能 |
 | リリース | マージとは別に、同一リビジョン・スモークテスト・戻し先・承認を確認する判定のみ |
-| 監査・RSI | `factory-monitor` が稼働許可と採否を管理。探索頻度、操作列、担当順を評価し採用・撤回。Dreaming の合成実験は製品報告と分離 |
+| 監査・RSI | `factory-monitor` が稼働許可と採否を管理。独立した `factory-auditor` が台帳を監査。探索頻度、操作列、担当順、部署構成、採点関数を評価し採用・撤回。Dreaming の合成実験は製品報告と分離 |
 
 ```sh
 cargo run --locked -- collect < fixtures/example.jsonl

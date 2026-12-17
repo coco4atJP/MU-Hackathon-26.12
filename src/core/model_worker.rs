@@ -43,10 +43,44 @@ impl Worker {
         request: &I,
         deadline: Duration,
     ) -> Result<O> {
+        self.transport(request, deadline, MAX_REQUEST_BYTES, 4096, &[])
+    }
+
+    // Local code transformation has a larger typed payload than the model adapters.
+    pub(crate) fn scoring<I: Serialize, O: serde::de::DeserializeOwned>(
+        &self,
+        request: &I,
+        rustc: &Path,
+        node: &Path,
+    ) -> Result<O> {
+        self.transport(
+            request,
+            Duration::from_secs(15),
+            65536,
+            8192,
+            &[("RUSTC", rustc), ("NODE", node)],
+        )
+    }
+
+    pub(crate) fn propose_source<I: Serialize, O: serde::de::DeserializeOwned>(
+        &self,
+        request: &I,
+    ) -> Result<O> {
+        self.transport(request, Duration::from_secs(55), 16384, 8192, &[])
+    }
+
+    fn transport<I: Serialize, O: serde::de::DeserializeOwned>(
+        &self,
+        request: &I,
+        deadline: Duration,
+        input_limit: usize,
+        output_limit: u64,
+        environment: &[(&str, &Path)],
+    ) -> Result<O> {
         let mut payload = serde_json::to_vec(request)?;
         payload.push(b'\n');
         ensure!(
-            payload.len() <= MAX_REQUEST_BYTES,
+            payload.len() <= input_limit,
             "worker request exceeds size limit"
         );
         let mut input = tempfile::tempfile()?;
@@ -62,6 +96,7 @@ impl Worker {
             .stdin(Stdio::from(input))
             .stdout(out.try_clone()?)
             .stderr(Stdio::null());
+        cmd.envs(environment.iter().copied());
         if let Some(path) = &self.model_config {
             cmd.env("FACTORY_MODEL_CONFIG", path);
         }
@@ -91,6 +126,6 @@ impl Worker {
         }
         result?;
         out.rewind()?;
-        read_json(out.take(4097), 4096).context("invalid worker reply")
+        read_json(out.take(output_limit + 1), output_limit).context("invalid worker reply")
     }
 }

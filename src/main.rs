@@ -18,6 +18,23 @@ struct Cli {
     command: Action,
 }
 #[derive(Subcommand)]
+enum BoardTask {
+    List,
+    Claim {
+        #[arg(long)]
+        persona: String,
+        #[arg(long)]
+        ticket: String,
+    },
+    Release {
+        #[arg(long)]
+        persona: String,
+        #[arg(long)]
+        ticket: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum Action {
     Demo,
     /// Run the feedback, verification, delivery and self-improvement loop.
@@ -157,7 +174,12 @@ enum Action {
         #[arg(long)]
         run: Option<String>,
     },
+    /// Inspect, claim or release live issue tickets. Without a subcommand, read historical events.
     Board {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[command(subcommand)]
+        task: Option<BoardTask>,
         #[arg(long)]
         run: Option<String>,
         #[arg(long, default_value_t = 0)]
@@ -425,13 +447,36 @@ fn run(cli: Cli) -> Result<Option<Value>> {
             after,
             follow,
             source_log,
-        } => show_board(
-            &mut open()?,
-            run.as_deref(),
-            after,
-            follow,
-            source_log.as_deref(),
-        )?,
+            task,
+            config,
+        } => {
+            if let Some(task) = task {
+                anyhow::ensure!(
+                    run.is_none() && !follow && after == 0 && source_log.is_none(),
+                    "history filters cannot be combined with live tickets"
+                );
+                let config = config.context("board tasks require --config")?;
+                let (action, who, id) = match &task {
+                    BoardTask::List => ("list", None, None),
+                    BoardTask::Claim { persona, ticket } => {
+                        ("claim", Some(persona.as_str()), Some(ticket.as_str()))
+                    }
+                    BoardTask::Release { persona, ticket } => {
+                        ("release", Some(persona.as_str()), Some(ticket.as_str()))
+                    }
+                };
+                core::cycle::board_action(&cli.db, &config, action, who, id)?
+            } else {
+                anyhow::ensure!(config.is_none(), "use board --config PATH list");
+                show_board(
+                    &mut open()?,
+                    run.as_deref(),
+                    after,
+                    follow,
+                    source_log.as_deref(),
+                )?
+            }
+        }
     };
     Ok(Some(checked))
 }

@@ -23,17 +23,39 @@ QUESTION = {
 
 
 def payload(request, model, provider):
+    if isinstance(request, dict) and request.get("role") == "watch-v1":
+        if set(request) != {"role", "point", "stats"} or request["point"] not in (
+            "boot", "idle", "probe", "triage", "dispatch", "learn", "evolve", "board"
+        ):
+            raise ValueError("invalid checkpoint")
+        stats = request["stats"]
+        if (not isinstance(stats, dict)
+                or set(stats) != {"attempts", "failures", "merges", "findings", "pending", "revisions"}
+                or any(type(v) is not int or not 0 <= v < 2**64 for v in stats.values())):
+            raise ValueError("invalid counters")
+        questions = {"decision": {**QUESTION["decision"], "instructions":
+            "Monitor this Factory checkpoint and cumulative counts. Flag unusual failure ratios, "
+            "feedback amplification or revision churn. Review and block both pause dispatch."}}
+        return provider_payload(request, provider, model, questions)
+    return candidate(request, model, provider)
+
+
+def candidate(request, model, provider):
     if not isinstance(request, dict) or set(request) != FIELDS | {"role", "target"}:
         raise ValueError("invalid request shape")
-    if request["role"] != "monitor-v1" or request["target"] not in ("feedback", "swarm", "product"):
+    if request["role"] != "monitor-v1" or request["target"] not in ("feedback", "swarm", "product", "topology", "factory"):
         raise ValueError("invalid monitor target")
     if any(type(request[k]) is not int or not 0 <= request[k] < 2**32 for k in FIELDS):
         raise ValueError("invalid evidence count")
+    return provider_payload(request, provider, model, QUESTION)
+
+
+def provider_payload(request, provider, model, questions):
     if provider == "gemini":
         text = "\n".join(f"{key}: {value}" for key, value in request.items())
-        return {"model": model, "input": text, "questions": QUESTION}
+        return {"model": model, "input": text, "questions": questions}
     if provider == "liquid":
-        return {"model": model, "state": request, "questions": QUESTION}
+        return {"model": model, "state": request, "questions": questions}
     raise ValueError("specify a Decision provider")
 
 

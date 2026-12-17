@@ -168,6 +168,22 @@ enum CycleState {
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CyclePoint {
+    Boot,
+    Idle,
+    Probe,
+    Triage,
+    Board,
+    Dispatch,
+    Learn,
+    Evolve,
+    Error,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
 struct CycleStatus {
     at: u64,
     state: CycleState,
@@ -177,6 +193,11 @@ struct CycleStatus {
     merges: u64,
     attempts: u64,
     pending: u64,
+    failures: Option<u64>,
+    topology_version: Option<u64>,
+    factory_version: Option<u64>,
+    point: Option<CyclePoint>,
+    permitted: Option<bool>,
 }
 
 fn cycle_status(c: &Connection) -> Result<Option<CycleStatus>> {
@@ -192,6 +213,99 @@ fn cycle_status(c: &Connection) -> Result<Option<CycleStatus>> {
         )
         .optional()?;
     Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+// The local screen needs a short correlation ID and role, never job inputs,
+// full tickets, issue contents, eligible sets or the event detail payload.
+fn board_ref(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let id = row.get::<_, String>("ticket")?;
+    let short = (id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| &id[..8]);
+    let role = row
+        .get::<_, Option<String>>("owner")?
+        .filter(|s| core::personas::ROSTER.iter().any(|p| p.id == s));
+    Ok(json!({"id":short, "owner":role, "department":row.get::<_,String>("department")?}))
+}
+
+fn cycle_board(c: &Connection, visible_issues: &[Value]) -> Result<Option<Value>> {
+    if !c.table_exists(None, "cycle_board")? || !c.table_exists(None, "cycle_board_events")? {
+        return Ok(None);
+    }
+    let mut departments = json!({});
+    for dept in ["engineering", "testing", "feedback"] {
+        departments[dept] = json!({"open":0,"claimed":0,"running":0,"waiting":0});
+    }
+    let now = chrono::Utc::now().timestamp();
+    let mut active = vec![];
+    let mut tickets = c.prepare(
+        "SELECT ticket,department,state,owner,expires_at,attempt,area,code FROM cycle_board
+         WHERE department IN ('engineering','testing','feedback')
+           AND state IN ('open','claimed','running','waiting')
+         ORDER BY updated_at DESC,rowid DESC",
+    )?;
+    let mut rows = tickets.query([])?;
+    let mut total = 0;
+    while let Some(row) = rows.next()? {
+        let mut state = row.get::<_, String>("state")?;
+        let expiry = row.get::<_, Option<i64>>("expires_at")?;
+        if state == "claimed" && expiry.is_none_or(|end| end <= now) {
+            state = "open".to_owned();
+        }
+        let count = &mut departments[row.get::<_, String>("department")?][&state];
+        *count = json!(count.as_u64().unwrap_or(0) + 1);
+        total += 1;
+        if active.len() < 8 {
+            let mut item = board_ref(row)?;
+            // Link a ticket to an already visible local issue without exporting
+            // arbitrary task metadata, feedback text or an authorization digest.
+            let area = row.get::<_, String>("area")?;
+            let code = row.get::<_, String>("code")?;
+            if core::token(&area)
+                && core::token(&code)
+                && visible_issues
+                    .iter()
+                    .any(|v| v["area"] == area && v["code"] == code)
+            {
+                item["issue"] = json!(format!("{area}/{code}"));
+            }
+            item["state"] = json!(state);
+            if state == "open" {
+                item["owner"] = Value::Null;
+            }
+            if state == "claimed" {
+                item["expires_at"] = json!(expiry);
+            }
+            item["attempt"] = json!(row.get::<_, u64>("attempt")?);
+            active.push(item);
+        }
+    }
+    let mut events = c.prepare(
+        "SELECT ticket,department,at,event,owner FROM cycle_board_events
+         WHERE department IN ('engineering','testing','feedback')
+           AND event IN ('posted','claimed','released','expired','started','waiting',
+                         'finished','ineligible','withdrawn','handoff')
+         ORDER BY id DESC LIMIT 12",
+    )?;
+    let recent = events
+        .query_map([], |row| {
+            let mut item = board_ref(row)?;
+            item["event"] = json!(row.get::<_, String>("event")?);
+            item["at"] = json!(row.get::<_, u64>("at")?);
+            Ok(item)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let approvals = if c.table_exists(None, "cycle_changes")? {
+        counts(
+            c,
+            "SELECT target,count(*) FROM cycle_changes WHERE status='needs-approval'
+          AND target IN ('feedback','swarm','topology','factory') GROUP BY target",
+        )?
+    } else {
+        Counts::new()
+    };
+    Ok(Some(
+        json!({"departments":departments,"total":total,"active":active,"recent":recent,
+                   "approvals":approvals}),
+    ))
 }
 
 fn counts(c: &Connection, sql: &str) -> Result<Counts> {
@@ -310,6 +424,9 @@ fn snapshot_with_report(
     } else {
         None
     };
+    if let Some(board) = cycle_board(&t, &items)? {
+        s["cycle_board"] = board;
+    }
     let events = board::read(&t, None, 0, 25, true)?;
     let report = if include_report {
         board::last_imported_run_report(&t)?

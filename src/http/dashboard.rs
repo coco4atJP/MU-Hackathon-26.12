@@ -357,7 +357,13 @@ fn render_kinetic_flow_svg(out: &mut String, s: &Value, replay: &Value, lan: boo
         .as_object()
         .map(|m| m.values().filter_map(Value::as_u64).sum())
         .unwrap_or(needs_triage + investigate);
-    let board_total = n(&s["board_total"]);
+    let active = s["cycle_board"]["total"].as_u64();
+    let board_total = active.unwrap_or_else(|| n(&s["board_total"]));
+    let swarm_label = if active.is_some() {
+        "掲示板・未完了"
+    } else {
+        "検査・組立 Swarm"
+    };
     let wo_total = n(&s["work_orders"]["total"]);
     let wo_verified = n(&s["work_orders"]["verified"]);
     let import_errors = n(&s["import_errors"]);
@@ -388,7 +394,6 @@ fn render_kinetic_flow_svg(out: &mut String, s: &Value, replay: &Value, lan: boo
     };
 
     // Real symptom labels for gliding conveyor capsules (generic in LAN mode)
-    let fallback_caps = ["save-failed", "request-timeout", "repeated-press"];
     let mut cap_labels: Vec<String> = if lan {
         vec!["event-a".into(), "event-b".into(), "event-c".into()]
     } else {
@@ -400,14 +405,10 @@ fn render_kinetic_flow_svg(out: &mut String, s: &Value, replay: &Value, lan: boo
             .take(3)
             .collect()
     };
-    for fb in fallback_caps {
-        if cap_labels.len() < 3 {
-            cap_labels.push(fb.into());
-        }
-    }
+    cap_labels.resize(3, "—".into());
     let trim_cap = |v: &str| {
-        if v.len() > 15 {
-            format!("{}…", &v[..14])
+        if v.chars().count() > 15 {
+            format!("{}…", v.chars().take(14).collect::<String>())
         } else {
             v.to_owned()
         }
@@ -598,7 +599,7 @@ fn render_kinetic_flow_svg(out: &mut String, s: &Value, replay: &Value, lan: boo
     <polygon points="712,138 726,126 860,126 860,290 846,302 712,302" fill="#d4d2c9" stroke="#111316" stroke-width="2.4" stroke-linejoin="round"/>
     <rect class="hit-outline hit-face" x="712" y="138" width="134" height="164" rx="9" fill="#ffffff" stroke="#111316" stroke-width="2.4"/>
     <text x="724" y="158" fill="#687382" font-size="10.5" font-weight="800" class="mono">UNIT-03</text>
-    <text x="724" y="174" fill="#111316" font-size="12" font-weight="900">検査・組立 Swarm</text>
+    <text x="724" y="174" fill="#111316" font-size="12" font-weight="900" id="swarm-label">{swarm_label}</text>
     <!-- Mini-Bot + Spinning Gear inside Workshop Window -->
     <g transform="translate(722, 186)">
       <rect x="0" y="0" width="52" height="48" rx="6" fill="#eef4f0" stroke="#111316" stroke-width="1.8"/>
@@ -769,7 +770,7 @@ fn render_right_rail(
     } else if lan {
         "集計OK!"
     } else {
-        "稼働OK!"
+        "記録あり!"
     };
     let issue_slice = s["issue_items"]
         .as_array()
@@ -802,10 +803,12 @@ fn render_right_rail(
         let _ = write!(
             out,
             r#"<button type="button" class="hw-tab is-active" role="tab" aria-selected="true" data-tab="issues" aria-label="ローカル Issue"><span class="hw-tab-dot"></span><span>ISSUE</span><span class="hw-tab-count" id="issues-count">{}</span></button>
-    <button type="button" class="hw-tab" role="tab" aria-selected="false" data-tab="swarm" aria-label="最近の実行イベント"><span class="hw-tab-dot"></span><span>SWARM</span><span class="hw-tab-count" id="events-count">{}</span></button>
+    <button type="button" class="hw-tab" role="tab" aria-selected="false" data-tab="swarm" aria-label="Swarm 掲示板と実行イベント"><span class="hw-tab-dot"></span><span>SWARM</span><span class="hw-tab-count" id="events-count">{}</span></button>
     <button type="button" class="hw-tab" role="tab" aria-selected="false" data-tab="rsi" aria-label="RSI差分"><span class="hw-tab-dot"></span><span>RSI差分</span><span class="hw-tab-count">{}</span></button>"#,
             issue_slice.len(),
-            event_slice.len(),
+            s["cycle_board"]["total"]
+                .as_u64()
+                .unwrap_or(event_slice.len() as u64),
             eval_cases.len()
         );
     }
@@ -905,6 +908,19 @@ fn render_right_rail(
 
         // Pane 2: Swarm Execution Events
         out.push_str(r#"<div class="inspector-pane" id="swarm" data-pane="swarm">"#);
+        // Use the same text-only renderer on load and during polling.
+        let _ = write!(
+            out,
+            r#"<section id="cycle-board" hidden data-initial="{}" aria-labelledby="board-title">
+          <div class="board-head"><h2 id="board-title">Swarm 掲示板</h2><strong id="board-total"></strong></div>
+          <table aria-label="部署別の未完了作業"><thead><tr><th scope="col">部署</th><th scope="col">募集中</th><th scope="col">予約済</th><th scope="col">実行中</th><th scope="col">承認待</th></tr></thead>
+            <tbody id="board-counts"></tbody></table>
+          <p id="board-approvals" hidden></p>
+          <h3 id="board-active-heading">未完了の作業</h3><ul id="board-active"></ul>
+          <h3>直近の動き</h3><ol id="board-events"></ol>
+        </section>"#,
+            escape(&s["cycle_board"].to_string())
+        );
         render_processing_report(out, report);
         out.push_str(r#"<div class="card-stack" id="events-stack">"#);
         if event_slice.is_empty() {
@@ -1027,25 +1043,40 @@ fn render_cycle(out: &mut String, cycle: &Value) {
         _ => "",
     };
     let hidden = if label.is_empty() { " hidden" } else { "" };
+    let permit = match cycle["permitted"].as_bool() {
+        Some(true) => "許可",
+        Some(false) => "停止",
+        None => "記録なし",
+    };
+    let point = cycle["point"].as_str().unwrap_or("—");
     let _ = write!(
         out,
         r#"<section id="cycle-status" data-state="{}" aria-label="改善サイクルの最新記録"{hidden}>
   <div class="cycle-head"><h2>改善サイクル</h2><strong id="cycle-state" role="status">{label}</strong>
-  <time id="cycle-at">最終記録 {}</time></div><dl>"#,
+  <time id="cycle-at">最終記録 {}</time>
+  <div class="cycle-check">記録時の判定 <strong id="cycle-permit">{permit}</strong> · <code id="cycle-point">{}</code></div>
+  </div><dl class="cycle-versions" aria-label="自己改善の版数">"#,
         escape(state),
         fmt_time_full(&cycle["at"]),
+        escape(point),
     );
     for (key, title) in [
         ("feedback_version", "フィードバック版"),
-        ("swarm_version", "Swarm版"),
+        ("swarm_version", "担当版"),
+        ("topology_version", "組織版"),
+        ("factory_version", "Factory版"),
         ("findings", "発見"),
         ("attempts", "試行"),
+        ("failures", "失敗"),
         ("merges", "マージ"),
         ("pending", "未完了"),
     ] {
+        if key == "findings" {
+            out.push_str(r#"</dl><dl class="cycle-outcomes" aria-label="改善実績">"#);
+        }
         let value = cycle[key]
             .as_u64()
-            .map_or_else(String::new, |n| n.to_string());
+            .map_or_else(|| "—".to_owned(), |n| n.to_string());
         let _ = write!(
             out,
             r#"<div><dt>{title}</dt><dd data-cycle="{key}">{value}</dd></div>"#
@@ -1068,7 +1099,14 @@ fn render(
             if (0.0..=30.0)
                 .contains(&(chrono::Utc::now().timestamp_millis() as f64 / 1000.0 - t)) =>
         {
-            ("live", "常駐中")
+            (
+                "live",
+                if s["cycle"].is_object() {
+                    "記録更新"
+                } else {
+                    "常駐中"
+                },
+            )
         }
         _ => ("stale", "更新停止の可能性"),
     };
@@ -1265,6 +1303,50 @@ mod tests {
         cycle["merges"] = json!(-1);
         save(&cycle)?;
         assert!(snapshot()?.get("cycle").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_board_expires_claims_and_omits_untrusted_contents() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("board.sqlite");
+        let c = core::db(&path)?;
+        assert!(snapshot(&path, "")?.get("cycle_board").is_none());
+        c.execute_batch(
+            "CREATE TABLE cycle_board(ticket TEXT,department TEXT,state TEXT,owner TEXT,
+             expires_at INTEGER,attempt INTEGER,updated_at INTEGER,eligible TEXT,area TEXT,code TEXT);
+             CREATE TABLE cycle_board_events(id INTEGER PRIMARY KEY,ticket TEXT,department TEXT,
+             event TEXT,owner TEXT,at INTEGER,detail TEXT);
+             CREATE TABLE cycle_changes(target TEXT, status TEXT, proposed TEXT);
+             INSERT INTO cycle_changes VALUES('factory','needs-approval','private-mark');
+             INSERT INTO cycle_changes VALUES('private-mark','needs-approval','private-mark');
+             INSERT INTO cycle_board VALUES('private-mark','engineering','claimed','storage',1,1,999,'private-mark','private-mark','private-mark');
+             INSERT INTO cycle_board_events VALUES(1,'private-mark','testing','started','private-mark',1,'private-mark');
+             INSERT INTO cycle_board_events VALUES(2,'private-mark','testing','private-mark','tester',2,'private-mark');"
+        )?;
+        for n in 0..12 {
+            c.execute("INSERT INTO cycle_board VALUES(?,'testing','running','tester',NULL,1,?,'private-mark','private-mark','private-mark')",
+                      rusqlite::params![format!("{n:064x}"), n])?;
+        }
+        let local = snapshot(&path, "")?;
+        let board = &local["cycle_board"];
+        assert_eq!(board["total"], 13);
+        assert_eq!(board["departments"]["engineering"]["open"], 1);
+        assert_eq!(board["departments"]["testing"]["running"], 12);
+        assert_eq!(board["active"].as_array().unwrap().len(), 8);
+        assert_eq!(board["active"][0]["state"], "open");
+        assert!(board["active"][0]["owner"].is_null());
+        assert!(board["active"][0].get("expires_at").is_none());
+        assert_eq!(board["recent"].as_array().unwrap().len(), 1);
+        assert!(board["recent"][0]["owner"].is_null());
+        assert_eq!(board["approvals"]["factory"], 1);
+        let replay = core::demo()?;
+        let body = render(&local, None, &replay, false, "");
+        assert!(!body.contains("private-mark"));
+        assert!(!local.to_string().contains("private-mark"));
+        let proxy = snapshot_for(&path, "", true)?;
+        assert!(proxy.get("cycle_board").is_none());
+        assert!(!render(&proxy, None, &replay, true, "").contains("Swarm 掲示板"));
         Ok(())
     }
 

@@ -95,6 +95,32 @@ test(
       assert.equal(await page.locator("#issues-pager a").count(), 0);
       assert.match(await page.locator("#processing-report-body").innerText(), /run-old/);
 
+      assert.equal(await page.locator("#cycle-board").isHidden(), true);
+      assert.equal(await page.locator("#capsule-label-1").textContent(), "—");
+      // A live controller can start after the dashboard. Its board is distinct
+      // from the older harness event history and should update without a reload.
+      sqlite.exec(`
+        CREATE TABLE cycle_status(id INTEGER PRIMARY KEY, summary TEXT);
+        CREATE TABLE cycle_board(ticket TEXT, department TEXT, state TEXT, owner TEXT,
+          expires_at INTEGER, attempt INTEGER, updated_at INTEGER, area TEXT, code TEXT);
+        CREATE TABLE cycle_board_events(id INTEGER PRIMARY KEY, ticket TEXT,
+          department TEXT, at INTEGER, event TEXT, owner TEXT, detail TEXT);
+        CREATE TABLE cycle_changes(target TEXT, status TEXT, proposed TEXT);
+        INSERT INTO cycle_changes VALUES('factory','needs-approval','private-mark');
+      `);
+      const now = Math.floor(Date.now() / 1000);
+      const cycle = {
+        at: now, state: "running", point: "dispatch", permitted: true,
+        feedback_version: 1, swarm_version: 2, topology_version: 3, factory_version: 4,
+        findings: 8, attempts: 6, failures: 2, merges: 4, pending: 2,
+      };
+      sqlite.prepare("INSERT INTO cycle_status VALUES(1,?)").run(JSON.stringify(cycle));
+      sqlite.prepare("INSERT INTO cycle_board VALUES(?,'engineering','claimed','storage',?,2,?,'editor','symptom-1')")
+        .run(id(1), now + 120, now);
+      sqlite.prepare("INSERT INTO cycle_board_events VALUES(1,?,'testing',?,'finished','tester','private-mark')")
+        .run(id(2), now);
+      sqlite.prepare("INSERT INTO cycle_board_events VALUES(2,?,'feedback',?,'started','triage','private-mark')")
+        .run(id(3), now);
       for (let n = 2; n <= 51; n++) {
         insertIssue.run(
           id(n), "product", "editor", `symptom-${n}`, "needs-triage",
@@ -131,6 +157,38 @@ test(
       );
       assert.deepEqual(errors, []);
 
+      await page.locator('[data-tab="swarm"]').click();
+      assert.equal(await page.locator("#cycle-board").isVisible(), true);
+      assert.match(await page.locator("#board-active").innerText(), /storage/);
+      assert.match(await page.locator("#board-active").innerText(), /editor\/symptom-1/);
+      assert.match(await page.locator("#board-events").innerText(), /テスト · tester/);
+      assert.match(await page.locator("#board-events").innerText(), /フィードバック · triage/);
+      assert.match(await page.locator("#board-approvals").innerText(), /Factory 1件/);
+      assert.equal(await page.locator("#cycle-point").innerText(), "dispatch");
+      assert.equal(await page.locator("#cycle-permit").innerText(), "許可");
+      assert.equal(await page.locator('[data-cycle="factory_version"]').innerText(), "4");
+      assert.equal(await page.locator('[data-cycle="topology_version"]').innerText(), "3");
+      assert.equal(await page.locator("#kpi-swarm").textContent(), "1");
+      const state = await fetch(`${base}/api/status`).then((res) => res.json());
+      assert.doesNotMatch(JSON.stringify(state), /private-mark/);
+      assert.equal(state.cycle_board.departments.engineering.claimed, 1);
+      sqlite.exec("UPDATE cycle_board SET expires_at=1");
+      sqlite.prepare("UPDATE cycle_status SET summary=?")
+        .run(JSON.stringify({ ...cycle, state: "paused", permitted: false, point: "boot" }));
+      await page.reload();
+      assert.equal(await page.locator("#cycle-board").isVisible(), true);
+      assert.match(await page.locator("#board-active").innerText(), /募集中/);
+      assert.doesNotMatch(await page.locator("#board-active").innerText(), /storage/);
+      assert.equal(await page.locator("#cycle-permit").innerText(), "停止");
+      for (const width of [320, 390, 1024, 1440]) {
+        await page.setViewportSize({ width, height: 800 });
+        for (const selector of ["body", ".brand", "#cycle-status", "#cycle-board", "#swarm"]) {
+          const fits = await page.locator(selector).evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
+          assert.ok(fits, `${selector} overflow at ${width}px`);
+        }
+      }
+      assert.deepEqual(errors, []);
+      await page.locator('[data-tab="issues"]').click();
       await page.locator("#issues-pager a").click();
       await page.waitForLoadState("load");
       assert.equal(await page.locator("#issues-stack .ticket-card[data-kind]").count(), 1);

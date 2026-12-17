@@ -29,7 +29,9 @@ def valid_steps(steps, allowed):
 
 
 def validate(data):
-    if (not isinstance(data, dict) or set(data) != TOKENS | {"role", "allowed", "current"}
+    fields = TOKENS | {"role", "allowed", "current"}
+    if (not isinstance(data, dict) or set(data) not in (fields, fields | {"persona"})
+            or ("persona" in data and data["persona"] not in ("triage", "observability", "dreaming", "ux-reviewer"))
             or data["role"] != "design-probe" or not all(token(data[k]) for k in TOKENS)):
         raise ValueError("invalid strategy request")
     allowed = data["allowed"]

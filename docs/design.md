@@ -1,6 +1,6 @@
 # 設計メモ
 
-> 新しい自律運転は [cycle の実行手順](cycle.md) を参照してください。以下の従来の `serve`、`pilot-serve`、分類デモの範囲と、`cycle` の監視・製品統合・自己改善の範囲は異なります。
+> 最新の自律運転は [cycle の実行手順](cycle.md)、[Swarm の組織変更](topology.md)、[スケジューラのソース改修](source.md)、[独立監査](audit.md) を参照してください。以下の従来の `serve`、`pilot-serve`、分類デモの範囲と、`cycle` の監視・製品統合・自己改善の範囲は異なります。
 
 
 

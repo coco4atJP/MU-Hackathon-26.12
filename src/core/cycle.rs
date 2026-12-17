@@ -1,8 +1,11 @@
 //! Persistent control loop. Observations, learning and delivery share evidence,
 //! but never an authority to change the evaluator or write to a deployed product.
 mod authority;
+mod board;
 mod jobs;
 mod learn;
+mod source;
+mod topology;
 
 use super::{
     Baseline, DecisionModel, Event, RemoteTriage, db, model_worker::Worker, personas, put,
@@ -73,8 +76,20 @@ struct Config {
     #[serde(default)]
     monitor: PathBuf,
     watch: Option<authority::Watch>,
+    #[serde(skip)]
+    pulse: std::cell::Cell<(u64, bool, &'static str)>,
     monitor_model: Option<Model>,
     strategy_model: Option<Model>,
+    #[serde(default)]
+    manual_claims: bool,
+    board_worker: Option<PathBuf>,
+    board_config: Option<PathBuf>,
+    topology: Option<topology::Settings>,
+    factory_source: Option<source::Settings>,
+    #[serde(skip)]
+    team: topology::Team,
+    #[serde(skip)]
+    ranks: source::Ranks,
     #[serde(skip)]
     cache: PathBuf,
     triage: Option<Triage>,
@@ -97,6 +112,23 @@ impl Config {
             "invalid product or cycle size"
         );
         cfg.control = base.join(cfg.control);
+        if let Some(path) = &mut cfg.board_config {
+            ensure!(
+                cfg.board_worker.is_some(),
+                "board_config requires board_worker"
+            );
+            *path = base.join(&*path);
+        }
+        if let Some(worker) = &mut cfg.board_worker {
+            ensure!(!cfg.manual_claims, "select manual claims or a board worker");
+            *worker = base.join(&*worker);
+        }
+        if let Some(s) = &mut cfg.topology {
+            s.resolve(base)?;
+        }
+        if let Some(s) = &mut cfg.factory_source {
+            s.resolve(base)?;
+        }
         cfg.monitor = if cfg.monitor.as_os_str().is_empty() {
             std::env::current_exe()?.with_file_name("factory-monitor")
         } else {
@@ -174,38 +206,59 @@ fn record(
     Ok(())
 }
 
-fn summary(c: &Connection, state: &str) -> Result<Value> {
-    let mut summary = json!({"state":state,"at":now()});
-    for (key, sql) in [
-        (
-            "feedback_version",
-            "SELECT COUNT(*) FROM cycle_revisions WHERE target='feedback'",
-        ),
-        (
-            "swarm_version",
-            "SELECT COUNT(*) FROM cycle_revisions WHERE target='swarm'",
-        ),
-        (
-            "findings",
-            "SELECT COUNT(*) FROM cycle_evidence WHERE source IN ('probe','test','review')",
-        ),
-        ("attempts", "SELECT COUNT(*) FROM cycle_attempts"),
-        (
-            "merges",
-            "SELECT COUNT(*) FROM cycle_jobs WHERE state='merged'",
-        ),
-        (
-            "pending",
-            "SELECT (SELECT COUNT(*) FROM cycle_jobs WHERE state IN ('queued','running','waiting','committing')) + (SELECT COUNT(*) FROM cycle_changes WHERE status='needs-approval')",
-        ),
-    ] {
-        summary[key] = json!(c.query_row(sql, [], |r| r.get::<_, i64>(0))?);
+// One SQLite snapshot. The independent auditor also reads its own totals from disk.
+fn stats(c: &Connection) -> Result<Value> {
+    c.query_row("SELECT
+        (SELECT COUNT(*) FROM cycle_attempts),
+        (SELECT COUNT(*) FROM cycle_jobs WHERE state='merged'),
+        (SELECT COUNT(*) FROM cycle_evidence WHERE source IN ('probe','test','review')),
+        (SELECT COUNT(*) FROM cycle_jobs WHERE state IN ('queued','running','waiting','committing'))
+        + (SELECT COUNT(*) FROM cycle_changes WHERE status='needs-approval')
+        + (SELECT COUNT(*) FROM cycle_board b WHERE b.state IN ('open','claimed')
+           AND NOT EXISTS (SELECT 1 FROM cycle_jobs j WHERE j.job=b.job)),
+        (SELECT COUNT(*) FROM cycle_attempts WHERE outcome IN ('review-rejected','test-failed','interrupted','adapter-error')),
+        (SELECT COUNT(*) FROM cycle_revisions)",[],|r|Ok(json!({
+          "attempts":r.get::<_,u64>(0)?,"merges":r.get::<_,u64>(1)?,"findings":r.get::<_,u64>(2)?,
+          "pending":r.get::<_,u64>(3)?,"failures":r.get::<_,u64>(4)?,"revisions":r.get::<_,u64>(5)?
+        }))).map_err(Into::into)
+}
+
+fn summary(c: &Connection, state: &str, point: &str, permitted: bool) -> Result<Value> {
+    let tx = c.unchecked_transaction()?;
+    let c = &tx;
+    let mut summary = stats(c)?;
+    summary["state"] = json!(state);
+    summary["at"] = json!(now());
+    summary["point"] = json!(point);
+    summary["permitted"] = json!(permitted);
+    for target in ["feedback", "swarm", "topology", "factory"] {
+        summary[format!("{target}_version")] = json!(c.query_row(
+            "SELECT COUNT(*) FROM cycle_revisions WHERE target=?",
+            [target],
+            |r| r.get::<_, i64>(0)
+        )?);
     }
     c.execute(
         "INSERT OR REPLACE INTO cycle_status VALUES(1,?)",
         [summary.to_string()],
     )?;
     c.execute("INSERT INTO runtime_state VALUES(1,?,NULL,0) ON CONFLICT(id) DO UPDATE SET heartbeat=excluded.heartbeat",[now()])?;
+    c.execute(
+        "INSERT INTO cycle_checkpoints(at,point,permitted,snapshot) VALUES(?,?,?,?)",
+        params![
+            summary["at"].as_i64(),
+            point,
+            permitted,
+            summary.to_string()
+        ],
+    )?;
+    if c.last_insert_rowid() % 64 == 0 {
+        c.execute(
+            "DELETE FROM cycle_checkpoints WHERE id<=(SELECT MAX(id)-4096 FROM cycle_checkpoints)",
+            [],
+        )?;
+    }
+    tx.commit()?;
     Ok(summary)
 }
 
@@ -240,25 +293,79 @@ pub fn status(path: &Path) -> Result<Value> {
         }
         result[k] = Value::Array(items);
     }
+    result["board"] = board::status(&tx)?;
+    if tx.table_exists(None, "cycle_checkpoints")? {
+        let mut query =
+            tx.prepare("SELECT snapshot FROM cycle_checkpoints ORDER BY id DESC LIMIT 18")?;
+        let checkpoints = query
+            .query_map([], |r| r.get::<_, String>(0))?
+            .map(|item| Ok(serde_json::from_str::<Value>(&item?)?))
+            .collect::<Result<Vec<_>>>()?;
+        result["checkpoints"] = json!(checkpoints);
+    }
     Ok(result)
 }
 
-fn tick(c: &mut Connection, cfg: &Config, model: &dyn DecisionModel, tick: u64) -> Result<Value> {
-    let progress = tick * 5;
-    cfg.heartbeat(progress, false)?;
-    if !cfg.permitted()? {
-        return Ok(json!({"summary":summary(c,"paused")?}));
+pub fn board_action(
+    path: &Path,
+    config: &Path,
+    action: &str,
+    persona: Option<&str>,
+    ticket: Option<&str>,
+) -> Result<Value> {
+    let mut cfg = Config::load(config)?;
+    let mut c = db(path)?;
+    c.execute_batch(include_str!("cycle/schema.sql"))?;
+    board::init(&c)?;
+    crate::feedback::bind_product(&c, &cfg.product)?;
+    if action != "list" {
+        ensure!(cfg.permitted()?, "board is paused");
+        cfg.team = topology::load(&c, &cfg)?;
     }
-    summary(c, "running")?;
-    cfg.heartbeat(progress + 1, true)?;
-    let reverted = learn::revert(c, cfg)?;
+    board::action(&mut c, &cfg, action, persona, ticket)
+}
+
+fn tick(
+    c: &mut Connection,
+    cfg: &mut Config,
+    model: &dyn DecisionModel,
+    tick: u64,
+) -> Result<Value> {
+    let progress = tick * 10;
+    cfg.heartbeat(c, progress, false, "boot")?;
+    if !cfg.permitted()? {
+        return Ok(json!({"summary":summary(c,"paused","boot",false)?}));
+    }
+    summary(c, "running", "boot", true)?;
+    // Restore the last known-good source before running any candidate code.
+    let mut reverted = learn::revert(c, cfg)?;
+    cfg.team = topology::load(c, cfg)?;
+    cfg.ranks = source::start(c, cfg, &mut reverted)?;
+    cfg.checkpoint(c, progress + 1, "probe")?;
     let probes = learn::explore(c, cfg)?;
-    cfg.heartbeat(progress + 2, true)?;
+    cfg.checkpoint(c, progress + 2, "triage")?;
     sync_with_model(c, model)?;
-    cfg.heartbeat(progress + 3, true)?;
-    let delivery = jobs::dispatch(c, cfg, model.classifier_id())?;
-    cfg.heartbeat(progress + 4, true)?;
-    let changes = learn::improve(c, cfg)?;
+    cfg.checkpoint(c, progress + 3, "board")?;
+    let delivery = jobs::dispatch(c, cfg, model.classifier_id(), progress + 4)?;
+    cfg.checkpoint(c, progress + 5, "learn")?;
+    let mut changes = learn::improve(c, cfg)?;
+    cfg.checkpoint(c, progress + 6, "evolve")?;
+    // Preserve a rollback through the current sweep.
+    if reverted.is_null() {
+        let topology = topology::evolve(c, cfg)?;
+        let changed = topology["status"] == "allow";
+        if !topology.is_null() {
+            changes.push(topology);
+        }
+        let source = if changed {
+            Value::Null
+        } else {
+            source::evolve(c, cfg)?
+        };
+        if !source.is_null() {
+            changes.push(source);
+        }
+    }
     let blocked =
         delivery["state"] == "blocked" || changes.iter().any(|v| v["status"] == "blocked");
     let state = if blocked {
@@ -269,7 +376,7 @@ fn tick(c: &mut Connection, cfg: &Config, model: &dyn DecisionModel, tick: u64) 
         "running"
     };
     Ok(
-        json!({"summary":summary(c,state)?,"probes":probes,"delivery":delivery,"changes":changes,"reverted":reverted}),
+        json!({"summary":summary(c,state,"idle",cfg.permitted()?)?,"probes":probes,"delivery":delivery,"changes":changes,"reverted":reverted}),
     )
 }
 
@@ -308,17 +415,23 @@ pub fn run(
     lock.try_lock()
         .context("a controller is already running for this DB")?;
     c.execute_batch(include_str!("cycle/schema.sql"))?;
+    board::init(&c)?;
     crate::feedback::bind_product(&c, &cfg.product)?;
     let mut n = 0;
     loop {
         n += 1;
-        let outcome = tick(&mut c, &cfg, model, n);
-        cfg.heartbeat(n * 5 + 5, false)?;
+        let outcome = tick(&mut c, &mut cfg, model, n);
+        cfg.heartbeat(
+            &c,
+            n * 10 + 9,
+            false,
+            if outcome.is_ok() { "idle" } else { "error" },
+        )?;
         match outcome {
             Ok(value) if once => return Ok(Some(value)),
             Ok(value) => println!("{value}"),
             Err(error) => {
-                summary(&c, "error")?;
+                summary(&c, "error", "error", false)?;
                 if once {
                     return Err(error);
                 }

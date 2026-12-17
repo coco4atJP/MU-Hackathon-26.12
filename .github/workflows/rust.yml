@@ -62,3 +62,19 @@ jobs:
           python3 tests/cycle-models-smoke.py
           python3 tests/cycle-service-smoke.py
           python3 examples/closed-loop/demo.py
+      - name: Check board claims, reorganization and independent audit
+        run: |
+          python3 tests/board-smoke.py
+          python3 tests/board-model-smoke.py
+          python3 tests/topology-smoke.py
+          python3 tests/audit-smoke.py
+      - name: Prove oversight properties and compare with the monitor
+        if: runner.os == 'Linux'
+        run: bash lean/check.sh
+      - name: Compile, evaluate, adopt and roll back Factory scheduler source
+        run: |
+          rustup target add wasm32-unknown-unknown
+          python3 tests/policy-wasm-smoke.py
+          python3 tests/source-smoke.py
+          python3 tests/export-policy-smoke.py
+          python3 examples/closed-loop/evolution.py
