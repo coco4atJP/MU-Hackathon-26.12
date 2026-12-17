@@ -1,16 +1,18 @@
 //! Operator-deployed authority, independent from the proposal workers.
 //! Inputs must come from the trusted verifier, never from a worker's verdict.
-use anyhow::{Context, Result, ensure};
+mod oversight;
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use mu_hackathon_26_12::core::{JsonDecisionPort, governance, read_json};
+use oversight::{Lease, Limits, Stats, now, optional_text, publish};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::BTreeSet,
-    fs::{self, File},
-    io::{self, Read, Write},
+    fs::File,
+    io,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 #[derive(Parser)]
@@ -43,6 +45,13 @@ enum Action {
         heartbeat: PathBuf,
         #[arg(long)]
         permit: PathBuf,
+        /// Require a fresh permit from a separately running slow auditor.
+        #[arg(long)]
+        audit_permit: Option<PathBuf>,
+        #[arg(long, requires = "decision_config")]
+        decision_worker: Option<PathBuf>,
+        #[arg(long, requires = "decision_worker")]
+        decision_config: Option<PathBuf>,
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(2..=3600))]
         max_age: u64,
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=60))]
@@ -57,6 +66,7 @@ enum Action {
 struct Policy {
     auto_feedback: bool,
     auto_swarm: bool,
+    auto_topology: bool,
     auto_product: bool,
     max_attempts: u32,
 }
@@ -66,21 +76,11 @@ impl Default for Policy {
         Self {
             auto_feedback: true,
             auto_swarm: false,
+            auto_topology: false,
             auto_product: true,
             max_attempts: 3,
         }
     }
-}
-
-fn optional_text(path: &Path) -> Result<Option<String>> {
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        other => ensure!(other?.is_file(), "expected a regular control file"),
-    }
-    let mut value = String::new();
-    File::open(path)?.take(4097).read_to_string(&mut value)?;
-    ensure!(value.len() <= 4096, "oversized control file");
-    Ok(Some(value))
 }
 
 // Missing control directory, invalid configuration and unreadable switches
@@ -111,6 +111,8 @@ fn policy(control: &Path) -> Result<Option<Policy>> {
 enum Target {
     Feedback,
     Swarm,
+    Topology,
+    Factory,
     Product,
 }
 
@@ -184,6 +186,8 @@ fn check(input: &Receipt, control: &Path, port: Option<&JsonDecisionPort>) -> Re
     let within_scope = match input.target {
         Target::Feedback => paths == &["feedback.json"],
         Target::Swarm => paths == &["swarm.json"],
+        Target::Topology => paths == &["topology.json"],
+        Target::Factory => paths == &["swarm/policy.rs"],
         Target::Product => {
             (1..=64).contains(&paths.len())
                 && paths.iter().collect::<BTreeSet<_>>().len() == paths.len()
@@ -192,6 +196,11 @@ fn check(input: &Receipt, control: &Path, port: Option<&JsonDecisionPort>) -> Re
                         && !governance::control_path(p)
                         && !p.eq_ignore_ascii_case("feedback.json")
                         && !p.eq_ignore_ascii_case("swarm.json")
+                        && !p.eq_ignore_ascii_case("topology.json")
+                        && !p.eq_ignore_ascii_case("swarm/policy.rs")
+                        && !p.split('/').any(|s| {
+                            s.eq_ignore_ascii_case("lean") || s.eq_ignore_ascii_case("oversight")
+                        })
                 })
         }
     };
@@ -213,6 +222,8 @@ fn check(input: &Receipt, control: &Path, port: Option<&JsonDecisionPort>) -> Re
     let auto = match input.target {
         Target::Feedback => policy.auto_feedback,
         Target::Swarm => policy.auto_swarm,
+        Target::Topology => policy.auto_topology,
+        Target::Factory => false,
         Target::Product => policy.auto_product,
     };
     if auto && !matches!(advice, Some(Advice::Review)) {
@@ -232,6 +243,89 @@ struct Heartbeat {
     at: u64,
     progress: u64,
     busy: bool,
+    point: Option<String>,
+    stats: Option<Stats>,
+}
+
+struct Settings {
+    control: PathBuf,
+    heartbeat: PathBuf,
+    permit: PathBuf,
+    audit_permit: Option<PathBuf>,
+    decision: Option<JsonDecisionPort>,
+    max_age: u64,
+    poll: u64,
+}
+
+impl Settings {
+    fn authorize(&self, pulse: &Heartbeat, at: u64) -> Result<u64, &'static str> {
+        let mut deadline = u64::MAX;
+        let mut baseline = Stats::default();
+        if let Some(path) = &self.audit_permit {
+            // A crash between persisting a halt and replacing the previous
+            // lease must not let that still-fresh lease renew the watchdog.
+            match path.with_added_extension("halt").symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                _ => return Err("audit-halt"),
+            }
+            let lease: Lease = optional_text(path)
+                .ok()
+                .flatten()
+                .and_then(|data| serde_json::from_str(&data).ok())
+                .ok_or("invalid-audit")?;
+            if lease.status != "allow" || lease.reason != "healthy" || lease.incident.is_some() {
+                return Err("audit-halt");
+            }
+            if lease.issued_at > at
+                || at >= lease.expires_at
+                || lease.expires_at - lease.issued_at > 7201
+            {
+                return Err("expired-audit");
+            }
+            baseline = lease.stats;
+            deadline = lease.expires_at;
+        }
+        if pulse.point.is_none()
+            && pulse.stats.is_none()
+            && self.audit_permit.is_none()
+            && self.decision.is_none()
+        {
+            return Ok(deadline);
+        }
+        let limits = Limits::load(&self.control).map_err(|_| "invalid-control")?;
+        let point = pulse.point.as_deref().ok_or("missing-point")?;
+        if !matches!(
+            point,
+            "boot"
+                | "idle"
+                | "probe"
+                | "triage"
+                | "dispatch"
+                | "learn"
+                | "evolve"
+                | "error"
+                | "board"
+        ) {
+            return Err("unknown-point");
+        }
+        if point == "error" {
+            return Err("cycle-error");
+        }
+        let stats = pulse.stats.ok_or("missing-stats")?;
+        if stats.merges > stats.attempts || stats.failures > stats.attempts {
+            return Err("inconsistent-counters");
+        }
+        if self.audit_permit.is_some() {
+            // Newer DB snapshots can overtake a sampled heartbeat. Hold until a fresh pulse.
+            let delta = stats.since(baseline).ok_or("stale-counters")?;
+            if let Some(reason) = limits.violation(delta) {
+                return Err(reason);
+            }
+        } else if stats.pending > limits.max_pending {
+            return Err("backlog");
+        }
+        Ok(deadline)
+    }
 }
 
 #[derive(Default)]
@@ -242,7 +336,7 @@ struct Watch {
 impl Watch {
     fn observe(
         &mut self,
-        pulse: Heartbeat,
+        pulse: &Heartbeat,
         now: u64,
         tick: Instant,
         max_age: u64,
@@ -250,7 +344,7 @@ impl Watch {
         if pulse.at > now || now - pulse.at >= max_age {
             return Err("stale-heartbeat");
         }
-        let heartbeat_deadline = pulse.at + max_age;
+        let heartbeat_deadline = pulse.at.saturating_add(max_age);
         if !pulse.busy {
             self.busy_since = None;
             return Ok(heartbeat_deadline);
@@ -268,45 +362,54 @@ impl Watch {
         Ok(heartbeat_deadline.min(now + (max_age - elapsed)))
     }
 
-    fn publish(
-        &mut self,
-        control: &Path,
-        heartbeat: &Path,
-        permit: &Path,
-        max_age: u64,
-        poll: u64,
-    ) -> Result<()> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    fn check_point(&mut self, cfg: &Settings) -> Result<(u64, Option<String>), &'static str> {
+        let ready = || match policy(&cfg.control) {
+            Err(_) => Err("invalid-control"),
+            Ok(None) => Err("paused"),
+            Ok(Some(_)) => Ok(()),
+        };
+        ready()?;
         let sample = || -> Result<Heartbeat> {
             ensure!(
-                heartbeat.symlink_metadata()?.is_file(),
+                cfg.heartbeat.symlink_metadata()?.is_file(),
                 "invalid heartbeat file"
             );
-            read_json(File::open(heartbeat)?, 1024)
+            read_json(File::open(&cfg.heartbeat)?, 1024)
         };
-        let (status, reason, expires) = match policy(control) {
-            Err(_) => ("blocked", "invalid-control", now),
-            Ok(None) => ("blocked", "paused", now),
-            Ok(Some(_)) => match sample() {
-                Err(_) => ("blocked", "invalid-heartbeat", now),
-                Ok(pulse) => match self.observe(pulse, now, Instant::now(), max_age) {
-                    Err(reason) => ("blocked", reason, now),
-                    Ok(until) => ("allow", "healthy", until.min(now + 2 * poll + 1)),
-                },
-            },
-        };
-        let value =
-            json!({"status":status, "reason":reason, "issued_at":now, "expires_at":expires});
-        let mut file =
-            tempfile::NamedTempFile::new_in(permit.parent().context("missing permit directory")?)?;
-        writeln!(file, "{value}")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.as_file()
-                .set_permissions(fs::Permissions::from_mode(0o644))?;
+        let pulse = sample().map_err(|_| "invalid-heartbeat")?;
+        let at = now().map_err(|_| "clock-error")?;
+        let until = self.observe(&pulse, at, Instant::now(), cfg.max_age)?;
+        let mut deadline = until.min(cfg.authorize(&pulse, at)?);
+        if let Some(port) = &cfg.decision {
+            let request = json!({"role":"watch-v1", "point":pulse.point,"stats":pulse.stats});
+            match port
+                .decide::<_, Reply>(&request)
+                .map_err(|_| "model-unavailable")?
+                .decision
+            {
+                Advice::Clear => (),
+                Advice::Review => return Err("model-review"),
+                Advice::Block => return Err("model-veto"),
+            }
+            // Never renew against an older operator or audit decision after a slow call.
+            ready()?;
+            deadline = deadline.min(cfg.authorize(&pulse, now().map_err(|_| "clock-error")?)?);
         }
-        file.persist(permit)?;
+        Ok((deadline, pulse.point))
+    }
+
+    fn publish(&mut self, cfg: &Settings) -> Result<()> {
+        let result = self.check_point(cfg);
+        let at = now()?;
+        let (status, reason, expires, point) = match result {
+            Ok((until, point)) if until > at => {
+                ("allow", "healthy", until.min(at + 2 * cfg.poll + 1), point)
+            }
+            Ok(_) => ("blocked", "expired-sample", at, None),
+            Err(reason) => ("blocked", reason, at, None),
+        };
+        let value = json!({"status":status, "reason":reason, "issued_at":at, "expires_at":expires, "point":point});
+        publish(&cfg.permit, &value)?;
         println!("{value}");
         Ok(())
     }
@@ -335,6 +438,9 @@ fn main() -> Result<()> {
             control,
             heartbeat,
             permit,
+            audit_permit,
+            decision_worker,
+            decision_config,
             max_age,
             poll,
             once,
@@ -344,9 +450,28 @@ fn main() -> Result<()> {
                 "poll interval must be below max-age"
             );
             ensure!(heartbeat != permit, "heartbeat and permit must be separate");
+            ensure!(
+                !audit_permit
+                    .as_ref()
+                    .is_some_and(|p| p == &permit || p == &heartbeat),
+                "audit permit must be separate"
+            );
+            let decision = decision_worker
+                .zip(decision_config)
+                .map(|(worker, config)| JsonDecisionPort::new(&worker, &config))
+                .transpose()?;
+            let cfg = Settings {
+                control,
+                heartbeat,
+                permit,
+                audit_permit,
+                decision,
+                max_age,
+                poll,
+            };
             let mut watch = Watch::default();
             loop {
-                watch.publish(&control, &heartbeat, &permit, max_age, poll)?;
+                watch.publish(&cfg)?;
                 if once {
                     break;
                 }
@@ -368,10 +493,12 @@ mod tests {
         let mut sample = |s: u64, progress, busy| {
             let now = 1000 + s;
             watch.observe(
-                Heartbeat {
+                &Heartbeat {
                     at: now,
                     progress,
                     busy,
+                    point: None,
+                    stats: None,
                 },
                 now,
                 start + Duration::from_secs(s),

@@ -45,7 +45,7 @@ impl Probe {
     pub(super) fn valid(&self, steps: &[String]) -> bool {
         (1..=12).contains(&steps.len()) && steps.iter().all(|x| self.allowed.contains(x))
     }
-    fn current(&self, c: &Connection) -> Result<Vec<String>> {
+    pub(super) fn current(&self, c: &Connection) -> Result<Vec<String>> {
         if self.allowed.is_empty() {
             return Ok(vec![]);
         }
@@ -64,8 +64,21 @@ impl Probe {
     }
 }
 
-fn probe(p: &Probe, case: Option<&str>, steps: &[String]) -> Result<bool> {
+fn tester(team: &topology::Team, p: &Probe) -> String {
+    team.members("testing", &p.id, &["tester".to_string()])[0].clone()
+}
+
+pub(super) fn probe(
+    team: &topology::Team,
+    p: &Probe,
+    case: Option<&str>,
+    steps: &[String],
+) -> Result<bool> {
     let mut request = json!({"probe":p.id,"area":p.area,"code":p.code,"case":case});
+    if let Some(unit) = team.unit("testing", &p.id) {
+        request["unit"] = json!(unit);
+        request["persona"] = json!(tester(team, p));
+    }
     if !steps.is_empty() {
         request["steps"] = json!(steps);
     }
@@ -76,6 +89,9 @@ fn probe(p: &Probe, case: Option<&str>, steps: &[String]) -> Result<bool> {
 pub(super) fn explore(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
     let mut selected = Vec::new();
     let mut shadow = Vec::new();
+    let latest: i64 = c.query_row("SELECT COALESCE(MAX(seq),0) FROM cycle_sensors", [], |r| {
+        r.get(0)
+    })?;
     for p in &cfg.probes {
         if active(c, "feedback", &p.id, "shadow")? == "continuous" {
             selected.push(p);
@@ -86,7 +102,14 @@ pub(super) fn explore(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
                 EXISTS(SELECT 1 FROM events WHERE area=?) OR EXISTS(SELECT 1 FROM cycle_evidence WHERE area=?)
                 OR EXISTS(SELECT 1 FROM dream_findings WHERE probe=?)",
                 params![p.id,p.area,p.area,p.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-            shadow.push(((seq, !seen), p));
+            // Source policy can prioritize hypotheses but never starve one.
+            let fresh = latest.saturating_sub(seq) < 2 * cfg.probes.len() as i64;
+            let score = if fresh {
+                cfg.probe_rank(&p.id, seq, seen)?
+            } else {
+                0
+            };
+            shadow.push(((fresh, score, seq, !seen), p));
         }
     }
     if let Some((_, p)) = shadow.into_iter().min_by_key(|x| x.0) {
@@ -95,7 +118,14 @@ pub(super) fn explore(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
     let mut findings = Vec::new();
     for p in selected {
         ensure!(cfg.permitted()?, "probe permission expired");
-        let result = probe(p, None, &p.current(c)?);
+        let current = p.current(c)?;
+        let (ticket, owner) = board::service(c, cfg, Some(p))?;
+        let result = probe(&cfg.team, p, None, &current);
+        let outcome = match &result {
+            Ok(true) => "finding",
+            Ok(false) => "passed",
+            Err(_) => "unavailable",
+        };
         let t = c.transaction()?;
         let before: bool = t
             .query_row(
@@ -132,8 +162,9 @@ pub(super) fn explore(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
                         &p.area,
                         &p.code,
                         &event.event_id,
-                        &json!({"probe":p.id}),
+                        &json!({"probe":p.id,"persona":owner}),
                     )?;
+                    board::handoff(&t, &ticket, "probe", &json!(p.code))?;
                     findings.push(json!({"probe":p.id,"event":event.event_id,"state":"finding"}));
                     id = Some(event.event_id);
                 }
@@ -143,6 +174,12 @@ pub(super) fn explore(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
         t.execute("INSERT INTO cycle_sensors VALUES (?,?,?,?) ON CONFLICT(probe) DO UPDATE SET
             failed=excluded.failed,seq=excluded.seq,event=COALESCE(excluded.event,cycle_sensors.event)",
             params![p.id,failed,seq,id])?;
+        board::finish(
+            &t,
+            &ticket,
+            false,
+            &json!({"probe":p.id,"outcome":outcome,"event":id}),
+        )?;
         t.commit()?;
     }
     Ok(findings)
@@ -222,10 +259,24 @@ pub(super) fn approval(cfg: &Config, digest: &str) -> Result<bool> {
 }
 
 pub(super) fn improve(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
-    let path = cfg.control.join("eval.json");
-    if !path.try_exists()? {
+    if !cfg.control.join("eval.json").try_exists()? {
         return Ok(vec![]);
     }
+    ensure!(cfg.permitted()?, "feedback paused");
+    let (ticket, _) = board::service(c, cfg, None)?;
+    let result = assess(c, cfg);
+    let detail = match &result {
+        Ok(changes) => json!({"outcome":"assessed","changes":changes.len()}),
+        Err(_) => json!({"outcome":"unavailable"}),
+    };
+    let tx = c.transaction()?;
+    board::finish(&tx, &ticket, false, &detail)?;
+    tx.commit()?;
+    result
+}
+
+fn assess(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
+    let path = cfg.control.join("eval.json");
     ensure!(
         path.symlink_metadata()?.is_file() && path.metadata()?.len() <= 65536,
         "invalid control suite"
@@ -270,6 +321,8 @@ pub(super) fn improve(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
             contract: sha(&serde_json::to_vec(&(
                 p,
                 &current,
+                tester(&cfg.team, p),
+                cfg.team.unit("testing", &p.id),
                 sha(&fs::read(&p.worker)?),
             ))?),
         };
@@ -279,7 +332,7 @@ pub(super) fn improve(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
                 ensure!(cfg.permitted()?, "evaluation paused");
                 // Outside the occasional shadow slot this check was absent.
                 // Only newly caught positives count; every false alarm vetoes.
-                if probe(p, Some(&case.case), &current)? {
+                if probe(&cfg.team, p, Some(&case.case), &current)? {
                     if case.finding {
                         fixed += 1
                     } else {
@@ -299,7 +352,8 @@ pub(super) fn improve(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
     }
     for route in &cfg.routes {
         let key = route.key();
-        let previous = active(c, "swarm", &key, &route.personas[0])?;
+        let members = cfg.team.ranked(c, cfg, route)?;
+        let previous = members[0].clone();
         let success:Option<(String,String)>=c.query_row(
             "SELECT j.job,a.persona FROM cycle_jobs j JOIN cycle_attempts a ON a.job=j.job
              WHERE j.area=? AND j.code=? AND j.state='merged' AND a.outcome='merged' AND a.n>1
@@ -308,7 +362,7 @@ pub(super) fn improve(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
         let Some((job, persona)) = success else {
             continue;
         };
-        if !route.personas.contains(&persona) || persona == previous {
+        if !members.contains(&persona) || persona == previous {
             continue;
         }
         let cases: Vec<_> = suite
@@ -328,6 +382,7 @@ pub(super) fn improve(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
             suite: &hash,
             contract: sha(&serde_json::to_vec(&(
                 route,
+                &members,
                 sha(&fs::read(&route.delivery)?),
             ))?),
         };
@@ -363,7 +418,25 @@ pub(super) fn revert(c: &mut Connection, cfg: &Config) -> Result<Value> {
         "invalid rollback ticket"
     );
     let data = fs::read_to_string(path)?;
-    let digest = data.trim();
+    rollback(c, data.trim(), false)
+}
+
+// A rollback appends a receipt of the undone revision, not the identity of
+// the revision that has become active again. Resolve the surviving stack.
+pub(super) fn current(c: &Connection, target: &str, slot: &str) -> Result<String> {
+    let (digest,expected):(String,String)=c.query_row(
+        "SELECT r.digest,ch.proposed FROM cycle_revisions r JOIN cycle_changes ch ON ch.digest=r.digest
+         AND ch.target=r.target AND ch.slot=r.slot AND ch.status='allow'
+         WHERE r.target=? AND r.slot=? AND r.action='promote' ORDER BY r.version DESC LIMIT 1",
+        params![target,slot],|r| Ok((r.get(0)?,r.get(1)?)))?;
+    ensure!(
+        active(c, target, slot, "")? == expected,
+        "inconsistent active revision"
+    );
+    Ok(digest)
+}
+
+pub(super) fn rollback(c: &mut Connection, digest: &str, quarantine: bool) -> Result<Value> {
     let t = c.transaction()?;
     let (target, key, value, state): (String, String, String, String) = t
         .query_row(
@@ -375,7 +448,7 @@ pub(super) fn revert(c: &mut Connection, cfg: &Config) -> Result<Value> {
     if state == "reverted" {
         return Ok(Value::Null);
     }
-    let latest:String=t.query_row("SELECT digest FROM cycle_revisions WHERE target=? AND slot=? ORDER BY version DESC LIMIT 1",[&target,&key],|r|r.get(0))?;
+    let latest = current(&t, &target, &key)?;
     ensure!(
         latest == digest && state == "allow",
         "only the current revision can be reverted"
@@ -385,8 +458,22 @@ pub(super) fn revert(c: &mut Connection, cfg: &Config) -> Result<Value> {
         [digest],
     )?;
     t.execute("INSERT INTO cycle_revisions(target,slot,value,digest,action,at) VALUES(?,?,?,?,'rollback',?)",params![target,key,value,digest,now()])?;
+    if target == "factory" {
+        t.execute("UPDATE cycle_changes SET status='superseded' WHERE target='factory' AND status='needs-approval'",[])?;
+        t.execute("INSERT OR REPLACE INTO cycle_source_cutoff VALUES(1,(SELECT COALESCE(MAX(id),0) FROM cycle_evidence))",[])?;
+    }
+    if quarantine {
+        record(
+            &t,
+            "quarantine",
+            "factory",
+            "source-runtime",
+            &format!("trap-{digest}"),
+            &json!({"digest":digest}),
+        )?;
+    }
     t.commit()?;
-    Ok(json!({"target":target,"slot":key,"digest":digest}))
+    Ok(json!({"target":target,"slot":key,"digest":digest,"quarantined":quarantine}))
 }
 
 #[derive(Deserialize)]
@@ -439,8 +526,12 @@ fn design(
                  ON CONFLICT(id) DO UPDATE SET prior=excluded.prior,at=excluded.at,tries=cycle_designs.tries+1",
                 params![id, p.id, evidence, previous, now()],
             )?;
-            let req = json!({"role":"design-probe","probe":p.id,"area":p.area,"code":p.code,"allowed":p.allowed,
+            let mut req = json!({"role":"design-probe","probe":p.id,"area":p.area,"code":p.code,"allowed":p.allowed,
                 "current":current,"source":source,"signal":signal});
+            if cfg.team.unit("feedback", "*").is_some() {
+                req["persona"] =
+                    json!(cfg.team.members("feedback", "*", &["triage".to_string()])[0]);
+            }
             let result: Result<Design> = Worker::new(&model.worker)?
                 .with_model_config(Some(&model.config))?
                 .call_bounded(&req, Duration::from_secs(60));
@@ -474,14 +565,19 @@ fn design(
                 proposed: &proposed,
                 evidence: &evidence,
                 suite: hash,
-                contract: sha(&serde_json::to_vec(&(p, sha(&fs::read(&p.worker)?)))?),
+                contract: sha(&serde_json::to_vec(&(
+                    p,
+                    tester(&cfg.team, p),
+                    cfg.team.unit("testing", &p.id),
+                    sha(&fs::read(&p.worker)?),
+                ))?),
             };
             if let Some(decision) = consider(c, cfg, candidate, || {
                 let (mut fixed, mut regressions) = (0, 0);
                 for case in &tests {
                     ensure!(cfg.permitted()?, "evaluation paused");
-                    let before = probe(p, Some(&case.case), &current)? == case.finding;
-                    let after = probe(p, Some(&case.case), &next)? == case.finding;
+                    let before = probe(&cfg.team, p, Some(&case.case), &current)? == case.finding;
+                    let after = probe(&cfg.team, p, Some(&case.case), &next)? == case.finding;
                     if !before && after {
                         fixed += 1
                     }

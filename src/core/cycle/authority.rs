@@ -31,14 +31,27 @@ pub(super) struct Verdict {
 }
 
 impl Config {
-    pub(super) fn heartbeat(&self, progress: u64, busy: bool) -> Result<()> {
+    pub(super) fn checkpoint(&self, c: &Connection, progress: u64, point: &str) -> Result<()> {
+        self.heartbeat(c, progress, true, point)?;
+        ensure!(self.permitted()?, "checkpoint {point}: permission revoked");
+        summary(c, "running", point, true)?;
+        Ok(())
+    }
+
+    pub(super) fn heartbeat(
+        &self,
+        c: &Connection,
+        progress: u64,
+        busy: bool,
+        point: &str,
+    ) -> Result<()> {
         if let Some(w) = &self.watch {
             let mut file =
                 tempfile::NamedTempFile::new_in(w.heartbeat.parent().context("heartbeat parent")?)?;
             writeln!(
                 file,
                 "{}",
-                json!({"at":now(),"progress":progress,"busy":busy})
+                json!({"at":now(),"progress":progress,"busy":busy,"point":point,"stats":stats(c)?})
             )?;
             #[cfg(unix)]
             {

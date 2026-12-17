@@ -39,6 +39,15 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           node --test tests/*.test.mjs
+          cargo build --locked
+          bash lean/check.sh
+          rustup target add wasm32-unknown-unknown
+          python3 tests/policy-wasm-smoke.py
+          python3 tests/source-smoke.py
+          python3 tests/export-policy-smoke.py
+          python3 tests/board-smoke.py
+          python3 tests/board-model-smoke.py
+          python3 tests/topology-smoke.py
           cargo build --release --locked
       - name: Smoke-test and freeze the actual built binary
         id: freeze
@@ -47,10 +56,16 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           mkdir -p bundle package/deploy package/docs package/workers package/scripts package/runtime/pi package/fixtures
-          install -m 0755 target/release/factory target/release/factory-monitor package/
+          install -m 0755 target/release/factory target/release/factory-monitor target/release/factory-auditor package/
+          install -m 0755 workers/{audit_model,board_model,topology_model,policy_wasm,source_model}.py package/workers/
+          install -m 0644 workers/policy_wasm.mjs package/workers/
+          install -m 0755 scripts/export-policy.py package/scripts/
+          mkdir -p package/swarm package/lean
+          install -m 0644 swarm/policy.rs package/swarm/
+          install -m 0644 lean/{FactorySafety.lean,lean-toolchain} package/lean/
           install -m 0755 workers/monitor_decision_model.py workers/strategy_model.py workers/delivery_model.py package/workers/
-          install -m 0644 deploy/factory{-monitor,-cycle}.service package/deploy/
-          install -m 0644 docs/{cycle,delivery,delivery-model,monitor,strategy-model,closed-loop-demo}.md package/docs/
+          install -m 0644 deploy/factory{-monitor,-cycle,-auditor}.service package/deploy/
+          install -m 0644 docs/{cycle,delivery,delivery-model,monitor,strategy-model,closed-loop-demo,audit,proofs,policy-wasm,source,board,topology}.md package/docs/
           mkdir -p package/examples/closed-loop
           install -m 0644 examples/closed-loop/*.py package/examples/closed-loop/
           install -m 0755 workers/basket_solver.py workers/basket_chat_model.py workers/basket_swarm_model.py workers/issue_decision_model.py package/workers/
@@ -64,6 +79,8 @@ jobs:
           mkdir extracted
           tar -xzf bundle/factory-linux-x86_64.tar.gz -C extracted
           python3 extracted/examples/closed-loop/demo.py --factory "$PWD/extracted/factory"
+          python3 extracted/examples/closed-loop/evolution.py --factory "$PWD/extracted/factory"
+          python3 tests/audit-smoke.py "$PWD/extracted/factory"
           bash tests/pilot-service-smoke.sh "$PWD/extracted/factory" "$PWD/extracted/workers/basket_solver.py"
           python3 tests/decision-model-smoke.py "$PWD/extracted/factory" "$PWD/extracted/workers/issue_decision_model.py"
           sha256sum bundle/factory-linux-x86_64.tar.gz | awk '{print "digest="$1}' >> "$GITHUB_OUTPUT"

@@ -10,6 +10,10 @@ struct Job<'a> {
     state: String,
     attempts: usize,
     limit: usize,
+    eligible: Vec<String>,
+    owner: Option<String>,
+    priority: i64,
+    order: (i64, i64, i64, i64),
     input: (String, i64),
     previous: Value,
     receipt: Value,
@@ -38,15 +42,21 @@ fn inputs(c: &Connection, r: &Route) -> Result<(String, i64)> {
     Ok((policy.id().into(), count))
 }
 
-fn select<'a>(
+fn publish<'a>(
     c: &Connection,
     cfg: &'a Config,
     classifier: &str,
     budget: usize,
-) -> Result<Option<Job<'a>>> {
+) -> Result<Vec<Job<'a>>> {
     let fresh = synchronized(c, classifier)?;
-    let mut selected = None;
-    let mut priority = None;
+    let mut offers = Vec::new();
+    let mut live = BTreeSet::new();
+    let latest: i64 = c.query_row(
+        "SELECT COALESCE(MAX(rowid),0) FROM cycle_board",
+        [],
+        |row| row.get(0),
+    )?;
+    board::expire(c)?;
     for r in &cfg.routes {
         let mut stmt=c.prepare("SELECT kind,state,evidence_ids FROM factory_issues WHERE area=? AND code=? AND state!='inactive' ORDER BY kind")?;
         let mut rows = stmt.query([&r.area, &r.code])?;
@@ -93,6 +103,26 @@ fn select<'a>(
             .optional()?
             .unwrap_or_else(|| ("new".into(), 0, "null".into(), None));
         let receipt: Value = serde_json::from_str(receipt.as_deref().unwrap_or("null"))?;
+        // A pending candidate was reviewed against a specific snapshot.
+        // A later report can keep the same issue kind and route. Retire the
+        // prior approval instead of consuming it for the newly grouped job.
+        if fresh
+            && state == "waiting"
+            && let Some(original) = receipt.get("input")
+            && original != &json!(inputs(c, r)?)
+        {
+            c.execute(
+                "UPDATE cycle_jobs SET state='superseded',at=? WHERE job=?",
+                params![now(), id],
+            )?;
+            board::finish(
+                c,
+                &board::ticket(&id, attempts),
+                false,
+                &json!({"outcome":"inbox-changed"}),
+            )?;
+            continue;
+        }
         let rank = match state.as_str() {
             "committing" | "running" => 0,
             _ if !fresh || held || kinds.is_empty() => continue,
@@ -111,25 +141,144 @@ fn select<'a>(
             "new" => 4,
             _ => continue,
         };
-        if priority.is_none_or(|p| rank < p) {
-            priority = Some(rank);
-            selected = Some(Job {
-                id,
-                route: r,
-                kind,
-                state,
-                attempts,
-                limit: budget.min(r.personas.len()),
-                input: inputs(c, r)?,
-                previous: serde_json::from_str(&previous)?,
-                receipt,
-            });
+        let input = inputs(c, r)?;
+        // A retry retains its original job ID even if another report changes
+        // the ID derived from the grouped issue. Its verified receipt consumes
+        // all evidence in that route's snapshot. A recurrence adds an event.
+        if state == "new"
+            && c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM cycle_jobs WHERE area=? AND code=? AND state='merged'
+             AND json_extract(receipt,'$.input[0]')=? AND json_extract(receipt,'$.input[1]')=?)",
+                params![r.area, r.code, input.0, input.1],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            continue;
         }
+        let mut eligible = cfg.team.ranked(c, cfg, r)?;
+        let mut owner = None;
+        let mut order = (rank, 0, 0, 0);
+        if rank == 1 {
+            let original: String = c.query_row(
+                "SELECT persona FROM cycle_attempts WHERE job=? AND n=?",
+                params![id, attempts],
+                |row| row.get(0),
+            )?;
+            if !eligible.contains(&original) {
+                // A changed team may not claim an in-flight approval.
+                continue;
+            }
+            board::pending(c, cfg, r, &id, attempts, &original)?;
+            owner = Some(original);
+        }
+        let used = c
+            .prepare("SELECT persona FROM cycle_attempts WHERE job=?")?
+            .query_map([&id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        eligible.retain(|p| !used.contains(p));
+        let limit = budget.min(attempts + eligible.len());
+        if rank >= 2 {
+            let n = attempts + 1;
+            if n > limit {
+                c.execute(
+                    "UPDATE cycle_jobs SET state='exhausted',at=? WHERE job=?",
+                    params![now(), id],
+                )?;
+                continue;
+            }
+            let slot = board::post(
+                c,
+                cfg,
+                board::Offer {
+                    route: r,
+                    job: &id,
+                    attempt: n,
+                    eligible: &eligible,
+                    priority: rank,
+                },
+            )?;
+            live.insert(board::ticket(&id, n));
+            if cfg.manual_claims && slot.owner.is_none() {
+                continue;
+            }
+            owner = slot.owner;
+            // Reconciliation and approvals always win. Explicit claims are
+            // short-lived, then retries, urgent work, and ordinary work.
+            // After 90s or two board rotations it wins, even when a
+            // customized policy indefinitely prefers a different route.
+            let age = now().saturating_sub(slot.created);
+            order = if owner.is_some() {
+                (2, 0, 0, slot.seq)
+            } else if age >= 90 || latest.saturating_sub(slot.seq) >= 2 * cfg.routes.len() as i64 {
+                (3, 0, 0, slot.seq)
+            } else {
+                (4, rank, cfg.issue_rank(&r.key())?, slot.seq)
+            };
+        }
+        offers.push(Job {
+            id,
+            route: r,
+            kind,
+            state,
+            attempts,
+            limit,
+            eligible,
+            owner,
+            priority: rank,
+            order,
+            input,
+            previous: serde_json::from_str(&previous)?,
+            receipt,
+        });
     }
-    Ok(selected)
+    if fresh {
+        board::sweep(c, &live)?;
+    }
+    offers.sort_by_key(|j| j.order);
+    Ok(offers)
 }
 
-fn finish(c: &mut Connection, j: &Job<'_>, n: usize, persona: &str, result: &Value) -> Result<()> {
+fn select<'a>(mut offers: Vec<Job<'a>>, cfg: &Config) -> Result<Option<Job<'a>>> {
+    let Some(first) = offers.first() else {
+        return Ok(None);
+    };
+    if first.order.0 < 3 || cfg.board_worker.is_none() {
+        return Ok(Some(offers.remove(0)));
+    }
+    let worker = cfg
+        .board_worker
+        .as_deref()
+        .context("missing board worker")?;
+    let choices = offers
+        .iter()
+        .take_while(|j| (j.order.0, j.order.1) == (first.order.0, first.order.1))
+        .take(if first.order.0 == 3 { 1 } else { 8 })
+        .map(|j| {
+            json!({"ticket":board::ticket(&j.id,j.attempts+1),"area":j.route.area,
+                "code":j.route.code,"attempt":j.attempts+1,"priority":j.priority,
+                "eligible":j.eligible})
+        })
+        .collect::<Vec<_>>();
+    let Some((ticket, who)) = board::pick(cfg, worker, &choices)? else {
+        return Ok(None);
+    };
+    let mut picked = offers
+        .into_iter()
+        .find(|j| ticket == board::ticket(&j.id, j.attempts + 1))
+        .context("offer disappeared")?;
+    // A picker does not own a lease. A concurrent CLI claim still wins.
+    picked.eligible.sort_by_key(|p| p != &who);
+    Ok(Some(picked))
+}
+
+fn finish(
+    c: &mut Connection,
+    cfg: &Config,
+    j: &Job<'_>,
+    n: usize,
+    persona: &str,
+    result: &Value,
+) -> Result<()> {
     let outcome = result["state"].as_str().context("missing outcome")?;
     let source = match outcome {
         "review-rejected" => "review",
@@ -173,16 +322,53 @@ fn finish(c: &mut Connection, j: &Job<'_>, n: usize, persona: &str, result: &Val
         &format!("{}-{n}-{outcome}", j.id),
         &json!({"persona":persona,"outcome":outcome,"feedback":result["feedback"]}),
     )?;
+    let ticket = board::ticket(&j.id, n);
+    board::finish(
+        &t,
+        &ticket,
+        state == "waiting",
+        &json!({"outcome":outcome,"attempt":n}),
+    )?;
+    if matches!(source, "test" | "review" | "delivery") {
+        board::handoff(&t, &ticket, source, &result["feedback"]["code"])?;
+    }
+    if state == "queued" {
+        let next: Vec<_> = j
+            .eligible
+            .iter()
+            .filter(|p| *p != persona)
+            .cloned()
+            .collect();
+        if !next.is_empty() {
+            board::post(
+                &t,
+                cfg,
+                board::Offer {
+                    route: j.route,
+                    job: &j.id,
+                    attempt: n + 1,
+                    eligible: &next,
+                    priority: 2,
+                },
+            )?;
+        }
+    }
     t.commit()?;
     Ok(())
 }
 
-pub(super) fn dispatch(c: &mut Connection, cfg: &Config, classifier: &str) -> Result<Value> {
+pub(super) fn dispatch(
+    c: &mut Connection,
+    cfg: &Config,
+    classifier: &str,
+    progress: u64,
+) -> Result<Value> {
     let budget = cfg.budget()?;
-    let snapshot = c.transaction()?;
-    let selected = select(&snapshot, cfg, classifier, budget)?;
+    let snapshot = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let offers = publish(&snapshot, cfg, classifier, budget)?;
     snapshot.commit()?;
-    let Some(j) = selected else {
+    cfg.checkpoint(c, progress, "dispatch")?;
+    let Some(j) = select(offers, cfg)? else {
         return Ok(Value::Null);
     };
     let r = j.route;
@@ -190,11 +376,6 @@ pub(super) fn dispatch(c: &mut Connection, cfg: &Config, classifier: &str) -> Re
         delivery::product(&r.delivery)? == cfg.product,
         "wrong product for delivery route"
     );
-    let mut personas = r.personas.clone();
-    let preferred = learn::active(c, "swarm", &r.key(), &personas[0])?;
-    if let Some(i) = personas.iter().position(|p| *p == preferred) {
-        personas.swap(0, i)
-    }
     if matches!(j.state.as_str(), "committing" | "running") {
         let persona: String = c.query_row(
             "SELECT persona FROM cycle_attempts WHERE job=? AND n=?",
@@ -207,7 +388,7 @@ pub(super) fn dispatch(c: &mut Connection, cfg: &Config, classifier: &str) -> Re
         } else {
             json!({"state":"interrupted","feedback":{"code":"interrupted"}})
         };
-        finish(c, &j, j.attempts, &persona, &result)?;
+        finish(c, cfg, &j, j.attempts, &persona, &result)?;
         return Ok(result);
     }
     let n = if j.state == "waiting" {
@@ -216,17 +397,41 @@ pub(super) fn dispatch(c: &mut Connection, cfg: &Config, classifier: &str) -> Re
         j.attempts + 1
     };
     if n > j.limit {
-        c.execute(
+        let tx = c.transaction()?;
+        tx.execute(
             "UPDATE cycle_jobs SET state='exhausted',at=? WHERE job=?",
             params![now(), j.id],
         )?;
+        board::finish(
+            &tx,
+            &board::ticket(&j.id, n),
+            false,
+            &json!({"outcome":"attempt-budget"}),
+        )?;
+        tx.commit()?;
         return Ok(json!({"state":"blocked","reason":"attempt-budget","job":j.id}));
     }
-    let persona = personas.get(n - 1).context("changed route budget")?;
+    let persona = j
+        .owner
+        .as_ref()
+        .or_else(|| j.eligible.first())
+        .context("changed route budget")?;
+    if cfg.board_worker.is_some() {
+        ensure!(n <= cfg.budget()?, "budget changed during selection");
+    }
     let issue = json!({"id":j.id,"area":r.area,"code":r.code,"kind":j.kind,"attempt":n,"persona":persona,"previous":j.previous});
     ensure!(cfg.permitted()?, "delivery paused");
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if !synchronized(&tx, classifier)? || inputs(&tx, r)? != j.input {
+        return Ok(Value::Null);
+    }
+    if !board::start(
+        &tx,
+        &board::ticket(&j.id, n),
+        persona,
+        j.owner.is_some(),
+        j.state == "waiting",
+    )? {
         return Ok(Value::Null);
     }
     tx.execute("INSERT INTO cycle_jobs VALUES(?,?,?,'running',?,'null',NULL,?)
@@ -240,9 +445,9 @@ pub(super) fn dispatch(c: &mut Connection, cfg: &Config, classifier: &str) -> Re
     let mut receipt = Value::Null;
     let outcome = delivery::run_cached(&r.delivery, &issue, &cfg.cache, |change| {
         ensure!(change.product == cfg.product, "wrong product in receipt");
-        let digest = sha(&serde_json::to_vec(&(&issue, change))?);
+        let digest = sha(&serde_json::to_vec(&(&issue, change, &j.input))?);
         let decision=cfg.gate(&json!({"target":"product","digest":digest,"paths":change.paths,"attempts":n,"fixed":1,"regressions":0}))?;
-        receipt = json!({"digest":digest,"status":decision.status,"reason":decision.reason,"base":change.base,"head":change.head,"paths":change.paths});
+        receipt = json!({"digest":digest,"input":j.input,"status":decision.status,"reason":decision.reason,"base":change.base,"head":change.head,"paths":change.paths});
         if decision.status != "allow" {
             return Ok(false);
         }
@@ -266,6 +471,7 @@ pub(super) fn dispatch(c: &mut Connection, cfg: &Config, classifier: &str) -> Re
             if receipt["status"] != "allow" {
                 finish(
                     c,
+                    cfg,
                     &j,
                     n,
                     persona,
@@ -283,6 +489,6 @@ pub(super) fn dispatch(c: &mut Connection, cfg: &Config, classifier: &str) -> Re
     if !receipt.is_null() {
         result["receipt"] = receipt;
     }
-    finish(c, &j, n, persona, &result)?;
+    finish(c, cfg, &j, n, persona, &result)?;
     Ok(result)
 }
