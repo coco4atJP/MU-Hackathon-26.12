@@ -11,7 +11,7 @@ before = request["files"]["storage.json"]
 config = json.loads(before)
 config["persist"] = True
 if issue["persona"] == "storage":
-    if issue["attempt"] > 1 and issue["previous"] != {"code": "draft-overwrite"}:
+    if issue["attempt"] > 1 and issue["previous"] not in ({"code": "draft-overwrite"}, {"code": "runtime-precheck"}):
         sys.exit(2)
     config["per_note"] = True
 elif issue["persona"] != "frontend":

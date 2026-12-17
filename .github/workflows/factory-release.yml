@@ -58,14 +58,15 @@ jobs:
           mkdir -p bundle package/deploy package/docs package/workers package/scripts package/runtime/pi package/fixtures
           install -m 0755 target/release/factory target/release/factory-monitor target/release/factory-auditor package/
           install -m 0755 workers/{audit_model,board_model,topology_model,policy_wasm,source_model}.py package/workers/
-          install -m 0644 workers/policy_wasm.mjs package/workers/
+          install -m 0755 workers/runtime_{wasm,decision,pi,model}.py package/workers/
+          install -m 0644 workers/{policy,runtime}_wasm.mjs package/workers/
           install -m 0755 scripts/export-policy.py package/scripts/
           mkdir -p package/swarm package/lean
-          install -m 0644 swarm/policy.rs package/swarm/
+          install -m 0644 swarm/{policy,runtime}.rs package/swarm/
           install -m 0644 lean/{FactorySafety.lean,lean-toolchain} package/lean/
           install -m 0755 workers/monitor_decision_model.py workers/strategy_model.py workers/delivery_model.py package/workers/
           install -m 0644 deploy/factory{-monitor,-cycle,-auditor}.service package/deploy/
-          install -m 0644 docs/{cycle,delivery,delivery-model,monitor,strategy-model,closed-loop-demo,audit,proofs,policy-wasm,source,board,topology}.md package/docs/
+          install -m 0644 docs/{cycle,delivery,delivery-model,monitor,strategy-model,closed-loop-demo,audit,proofs,policy-wasm,source,board,topology,runtime,runtime-adapters}.md package/docs/
           mkdir -p package/examples/closed-loop
           install -m 0644 examples/closed-loop/*.py package/examples/closed-loop/
           install -m 0755 workers/basket_solver.py workers/basket_chat_model.py workers/basket_swarm_model.py workers/issue_decision_model.py package/workers/
@@ -80,6 +81,7 @@ jobs:
           tar -xzf bundle/factory-linux-x86_64.tar.gz -C extracted
           python3 extracted/examples/closed-loop/demo.py --factory "$PWD/extracted/factory"
           python3 extracted/examples/closed-loop/evolution.py --factory "$PWD/extracted/factory"
+          python3 extracted/examples/closed-loop/runtime_tools.py --factory "$PWD/extracted/factory"
           python3 tests/audit-smoke.py "$PWD/extracted/factory"
           bash tests/pilot-service-smoke.sh "$PWD/extracted/factory" "$PWD/extracted/workers/basket_solver.py"
           python3 tests/decision-model-smoke.py "$PWD/extracted/factory" "$PWD/extracted/workers/issue_decision_model.py"

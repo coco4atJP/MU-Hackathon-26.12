@@ -2,7 +2,7 @@
 //! workers receive bounded JSON. Verification gets a fresh export with no Git
 //! metadata. These process boundaries do not replace a trusted sandbox runner.
 use super::{
-    governance::{Audit, Change, Grade, Policy, control_path},
+    governance::{Audit, Change, Grade, JsonObject, Policy, product_path},
     read_json, sha, token,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -45,18 +45,6 @@ struct Proposal {
 struct Review {
     approved: bool,
     reason: Option<String>,
-}
-
-fn allowed(path: &str) -> bool {
-    path.len() <= 256
-        && !control_path(path)
-        && path.split('/').all(|p| {
-            !p.is_empty()
-                && !p.ends_with('.')
-                && !p.to_ascii_lowercase().starts_with(".git")
-                && p.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        })
 }
 
 fn input(bytes: &[u8]) -> Result<File> {
@@ -269,6 +257,52 @@ pub fn head(config: &Path) -> Result<String> {
     Git(&root).branch(&format!("refs/heads/{}", cfg.branch))
 }
 
+fn stage(source: &Git<'_>, local: &Git<'_>, base: &str) -> Result<()> {
+    let format = if base.len() == 64 { "sha256" } else { "sha1" };
+    local.git(&[
+        "init",
+        "-q",
+        "--template=",
+        &format!("--object-format={format}"),
+    ])?;
+    local.fetch(source, base)?;
+    local.git(&["read-tree", base])?;
+    Ok(())
+}
+
+/// Scan only tracked blobs at a single integration tip, without a checkout.
+pub(super) fn snapshot(config: &Path, product: &str) -> Result<String> {
+    let (mut cfg, _, root) = load(config)?;
+    cfg.paths.sort();
+    cfg.paths.dedup();
+    ensure!(
+        cfg.product.as_deref().unwrap_or("product") == product
+            && (1..=64).contains(&cfg.paths.len())
+            && cfg.paths.iter().all(|p| product_path(p)),
+        "invalid scan scope"
+    );
+    let source = Git(&root);
+    let base = source.branch(&format!("refs/heads/{}", cfg.branch))?;
+    let scratch = tempfile::tempdir()?;
+    let local = Git(scratch.path());
+    stage(&source, &local, &base)?;
+    let files = local.files(&cfg.paths)?;
+    Ok(cfg
+        .paths
+        .iter()
+        .map(|p| files[p].as_str().expect("text file"))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// Hooks can propose or object to a diff. They cannot approve a patch.
+pub(super) trait Hooks {
+    fn digest(&self) -> &str;
+    fn propose(&mut self, request: &Value) -> Result<Option<Vec<u8>>>;
+    fn veto(&mut self, point: u8, diff: &str) -> Result<bool>;
+    fn check_grant(&self) -> Result<()>;
+}
+
 /// Propose, verify and integrate a single issue on an explicitly configured
 /// branch. The caller must get independent authorization for the exact Change.
 pub fn run(
@@ -276,7 +310,7 @@ pub fn run(
     issue: &Value,
     authorize: impl FnOnce(&Change) -> Result<bool>,
 ) -> Result<Value> {
-    deliver(config, issue, None, authorize)
+    deliver(config, issue, None, None, |_| {}, authorize)
 }
 
 /// Persist only an independently verified proposal pending authorization.
@@ -285,6 +319,17 @@ pub fn run_cached(
     config: &Path,
     issue: &Value,
     cache: &Path,
+    authorize: impl FnOnce(&Change) -> Result<bool>,
+) -> Result<Value> {
+    run_extended(config, issue, cache, None, |_| {}, authorize)
+}
+
+pub(super) fn run_extended(
+    config: &Path,
+    issue: &Value,
+    cache: &Path,
+    hooks: Option<&mut dyn Hooks>,
+    observe: impl FnOnce(&Value),
     authorize: impl FnOnce(&Change) -> Result<bool>,
 ) -> Result<Value> {
     let mut builder = fs::DirBuilder::new();
@@ -308,7 +353,7 @@ pub fn run_cached(
             "candidate cache requires owner-only permissions"
         );
     }
-    deliver(config, issue, Some(cache), authorize)
+    deliver(config, issue, Some(cache), hooks, observe, authorize)
 }
 
 fn pending(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -330,6 +375,8 @@ fn deliver(
     config: &Path,
     issue: &Value,
     cache: Option<&Path>,
+    mut hooks: Option<&mut dyn Hooks>,
+    observe: impl FnOnce(&Value),
     authorize: impl FnOnce(&Change) -> Result<bool>,
 ) -> Result<Value> {
     let initial_config = fingerprint(config, &[])?;
@@ -341,7 +388,7 @@ fn deliver(
         token(&product)
             && issue.is_object()
             && (1..=64).contains(&cfg.paths.len())
-            && cfg.paths.iter().all(|p| allowed(p)),
+            && cfg.paths.iter().all(|p| product_path(p)),
         "invalid delivery scope"
     );
     let secs = cfg.timeout_secs.unwrap_or(60);
@@ -376,15 +423,7 @@ fn deliver(
     let base = source.branch(&branch)?;
     let scratch = tempfile::tempdir()?;
     let local = Git(scratch.path());
-    let format = if base.len() == 64 { "sha256" } else { "sha1" };
-    local.git(&[
-        "init",
-        "-q",
-        "--template=",
-        &format!("--object-format={format}"),
-    ])?;
-    local.fetch(&source, &base)?;
-    local.git(&["read-tree", &base])?;
+    stage(&source, &local, &base)?;
     let files = local.files(&cfg.paths)?;
     if local.check(&check, issue, limit)?.is_none() {
         return Ok(
@@ -392,21 +431,28 @@ fn deliver(
         );
     }
 
-    let key = sha(&serde_json::to_vec(&(issue, &base, &contract))?);
+    let scope = match &hooks {
+        Some(h) => sha(&serde_json::to_vec(&(&contract, h.digest()))?),
+        None => contract.clone(),
+    };
+    let key = sha(&serde_json::to_vec(&(issue, &base, &scope))?);
     let entry = cache.map(|dir| dir.join(&key));
     let data = if let Some(cached) = entry.as_deref().map(pending).transpose()?.flatten() {
         cached
     } else {
-        let (ok, data) = invoke(
-            &worker,
-            tempfile::tempdir()?.path(),
-            json!({"issue":issue,"base":base,"paths":cfg.paths,"files":files}),
-            limit,
-        )?;
-        ensure!(ok, "delivery proposer failed");
-        data
+        let request = json!({"issue":issue,"base":base,"paths":cfg.paths,"files":files});
+        if let Some(h) = hooks.as_deref_mut()
+            && let Some(data) = h.propose(&request)?
+        {
+            data
+        } else {
+            let (ok, data) = invoke(&worker, tempfile::tempdir()?.path(), request, limit)?;
+            ensure!(ok, "delivery proposer failed");
+            data
+        }
     };
-    let proposal: Proposal = serde_json::from_slice(&data).context("invalid delivery proposal")?;
+    let JsonObject(proposal): JsonObject<Proposal> =
+        serde_json::from_slice(&data).context("invalid delivery proposal")?;
     // Apply to the isolated index only. Derive scope from the actual Git diff
     // (including both sides of a rename), never from a worker's claims.
     local.execute(
@@ -431,7 +477,7 @@ fn deliver(
                 .is_empty(),
         "out-of-scope or non-regular product change"
     );
-    local.files(&paths)?;
+    observe(&local.files(&paths)?);
     let tree = local.git(&["write-tree"])?;
     // Identical proposals for the same parent must produce the same ID when
     // retried after a human review.
@@ -455,11 +501,20 @@ fn deliver(
         .trim()
         .to_string();
     let outcome = |state: &str, code: &str| json!({"state":state,"base":base,"head":head,"paths":paths,"feedback":{"code":code}});
+    let patch = if reviewer.is_some() || hooks.is_some() {
+        local.git(&["diff", "--no-ext-diff", "--no-textconv", &base, &head])?
+    } else {
+        String::new()
+    };
+    if let Some(h) = hooks.as_deref_mut()
+        && h.veto(1, &patch)?
+    {
+        return Ok(outcome("review-rejected", "runtime-precheck"));
+    }
     if let Some(code) = local.check(&check, issue, limit)? {
         return Ok(outcome("test-failed", &code));
     }
     if let Some(exe) = &reviewer {
-        let patch = local.git(&["diff", "--no-ext-diff", "--no-textconv", &base, &head])?;
         let (ok, data) = invoke(
             exe,
             tempfile::tempdir()?.path(),
@@ -467,7 +522,8 @@ fn deliver(
             limit,
         )?;
         ensure!(ok, "delivery reviewer failed");
-        let review: Review = serde_json::from_slice(&data).context("invalid delivery review")?;
+        let JsonObject(review): JsonObject<Review> =
+            serde_json::from_slice(&data).context("invalid delivery review")?;
         if !review.approved {
             let reason = review
                 .reason
@@ -481,6 +537,11 @@ fn deliver(
         fingerprint(config, &programs)? == contract,
         "delivery contract changed during verification"
     );
+    if let Some(h) = hooks.as_deref_mut()
+        && h.veto(2, &patch)?
+    {
+        return Ok(outcome("review-rejected", "runtime-postcheck"));
+    }
     let change = Change {
         product,
         base: base.clone(),
@@ -493,7 +554,7 @@ fn deliver(
             grade: Grade::Medium,
             in_scope: true,
             rationale: format!(
-                "Scoped product fix with independent verification, contract {contract}"
+                "Scoped product fix with independent verification, contract {scope}"
             ),
         },
     };
@@ -519,6 +580,9 @@ fn deliver(
         fingerprint(config, &programs)? == contract,
         "delivery contract changed after authorization"
     );
+    if let Some(h) = hooks {
+        h.check_grant()?;
+    }
     source.git(&["update-ref", "--no-deref", &branch, &head, &base])?;
     // The Git CAS is final even if cache cleanup fails.
     if let Some(path) = entry {

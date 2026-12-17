@@ -279,16 +279,10 @@ pub(super) fn finish(c: &Connection, id: &str, waiting: bool, detail: &Value) ->
 pub(super) fn service(
     c: &mut Connection,
     cfg: &Config,
-    probe: Option<&Probe>,
+    probe: Option<(&str, &str, &str)>,
 ) -> Result<(String, String)> {
     let (department, key, area, code, default) = match probe {
-        Some(p) => (
-            "testing",
-            p.id.as_str(),
-            p.area.as_str(),
-            p.code.as_str(),
-            "tester",
-        ),
+        Some((key, area, code)) => ("testing", key, area, code, "tester"),
         None => ("feedback", "*", "factory", "feedback", "triage"),
     };
     let id = sha(format!("{department}/{key}").as_bytes());

@@ -1,11 +1,17 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 """Aggregate-only monitor advice. The Rust gate decides scope and authorization."""
 import json
+from pathlib import Path
 import sys
+
+# -I ignores user packages, PYTHONPATH and the worker's current directory.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from issue_decision_model import parse_answer
 from model_http import config, decode, fetch_json, read_bounded
 
+TARGETS = ("feedback", "swarm", "product", "topology", "factory", "runtime")
 FIELDS = {"fixed", "regressions", "attempts", "path_count"}
 CHOICES = {
     "clear": "No additional risk is apparent from these counts.",
@@ -43,7 +49,7 @@ def payload(request, model, provider):
 def candidate(request, model, provider):
     if not isinstance(request, dict) or set(request) != FIELDS | {"role", "target"}:
         raise ValueError("invalid request shape")
-    if request["role"] != "monitor-v1" or request["target"] not in ("feedback", "swarm", "product", "topology", "factory"):
+    if request["role"] != "monitor-v1" or request["target"] not in TARGETS:
         raise ValueError("invalid monitor target")
     if any(type(request[k]) is not int or not 0 <= request[k] < 2**32 for k in FIELDS):
         raise ValueError("invalid evidence count")
@@ -67,6 +73,9 @@ def parse(raw):
     if not isinstance(answers, dict) or set(answers) != {"decision"}:
         raise ValueError("invalid answer keys")
     answer = parse_answer(answers["decision"], CHOICES)
+    # A low-confidence veto still fails closed, even with operator consent.
+    if answers["decision"]["choice"] == "block":
+        return {"decision": "block"}
     return {"decision": "review" if answer == "unknown" else answer}
 
 

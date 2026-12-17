@@ -1,6 +1,7 @@
 //! Only the controller constructs receipts. Neither an agent nor a product
 //! selects the monitor, its control files, its evaluation set or its budget.
 use super::*;
+use crate::core::governance::JsonObject;
 use std::{
     fs::File,
     io::{Seek, Write},
@@ -16,7 +17,10 @@ pub(super) struct Watch {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Permit {
+    reason: String,
+    point: Option<String>,
     status: String,
     issued_at: i64,
     expires_at: i64,
@@ -96,9 +100,23 @@ impl Config {
         if !info.is_file() {
             return Ok(false);
         }
-        let p: Permit = read_json(File::open(&w.permit)?, 1024)?;
+        let JsonObject(p): JsonObject<Permit> = read_json(File::open(&w.permit)?, 1024)?;
         let t = now();
         Ok(p.status == "allow"
+            && p.reason == "healthy"
+            && p.point.as_deref().is_none_or(|p| {
+                matches!(
+                    p,
+                    "boot"
+                        | "probe"
+                        | "triage"
+                        | "board"
+                        | "dispatch"
+                        | "learn"
+                        | "evolve"
+                        | "idle"
+                )
+            })
             && (0..=t).contains(&p.issued_at)
             && t < p.expires_at
             && p.expires_at - p.issued_at <= 121)
@@ -149,7 +167,7 @@ impl Config {
     }
 
     pub(super) fn gate(&self, receipt: &Value) -> Result<Verdict> {
-        let result: Verdict = self.ask("check", Some(receipt))?;
+        let JsonObject(result): JsonObject<Verdict> = self.ask("check", Some(receipt))?;
         ensure!(
             receipt["digest"] == result.digest
                 && matches!(

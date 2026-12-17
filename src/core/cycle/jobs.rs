@@ -379,6 +379,7 @@ pub(super) fn dispatch(
     cfg: &Config,
     classifier: &str,
     progress: u64,
+    reverted: &mut Value,
 ) -> Result<Value> {
     let budget = cfg.budget()?;
     let snapshot = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -436,6 +437,10 @@ pub(super) fn dispatch(
     if cfg.board_worker.is_some() {
         ensure!(n <= cfg.budget()?, "budget changed during selection");
     }
+    let prior = c.query_row(
+        "SELECT CASE outcome WHEN 'review-rejected' THEN 1 WHEN 'test-failed' THEN 2 ELSE 3 END FROM cycle_attempts WHERE job=? AND n=?",
+        params![j.id,n-1],|r|r.get(0)).optional()?.unwrap_or(0);
+    let mut runtime = runtime::Trial::new(cfg, r, n, prior);
     let issue = json!({"id":j.id,"area":r.area,"code":r.code,"kind":j.kind,"attempt":n,"persona":persona,"previous":j.previous});
     ensure!(cfg.permitted()?, "delivery paused");
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -461,29 +466,45 @@ pub(super) fn dispatch(
     cfg.refresh(&tx)?;
     tx.commit()?;
     let mut receipt = Value::Null;
-    let outcome = delivery::run_cached(&r.delivery, &issue, &cfg.cache, |change| {
-        ensure!(change.product == cfg.product, "wrong product in receipt");
-        let digest = sha(&serde_json::to_vec(&(&issue, change, &j.input))?);
-        let decision=cfg.gate(&json!({"target":"product","digest":digest,"paths":change.paths,"attempts":n,"fixed":1,"regressions":0}))?;
-        receipt = json!({"digest":digest,"input":j.input,"status":decision.status,"reason":decision.reason,"base":change.base,"head":change.head,"paths":change.paths});
-        if decision.status != "allow" {
-            return Ok(false);
-        }
-        let commit = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if inputs(&commit, r)? != j.input {
-            receipt["status"] = json!("blocked");
-            receipt["reason"] = json!("inbox-changed");
-            return Ok(false);
-        }
-        commit.execute(
-            "UPDATE cycle_jobs SET state='committing',receipt=? WHERE job=?",
-            params![receipt.to_string(), j.id],
-        )?;
-        commit.commit()?;
-        Ok(true)
-    });
+    let hooks = runtime.as_mut().map(|h| h as &mut dyn delivery::Hooks);
+    let mut flags = None;
+    let outcome = delivery::run_extended(
+        &r.delivery,
+        &issue,
+        &cfg.cache,
+        hooks,
+        |files| flags = runtime::observe_flags(cfg, r, files),
+        |change| {
+            ensure!(change.product == cfg.product, "wrong product in receipt");
+            let digest = sha(&serde_json::to_vec(&(&issue, change, &j.input))?);
+            let decision=cfg.gate(&json!({"target":"product","digest":digest,"paths":change.paths,"attempts":n,"fixed":1,"regressions":0}))?;
+            receipt = json!({"digest":digest,"input":j.input,"status":decision.status,"reason":decision.reason,"base":change.base,"head":change.head,"paths":change.paths});
+            if decision.status != "allow" {
+                return Ok(false);
+            }
+            let commit = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if inputs(&commit, r)? != j.input {
+                receipt["status"] = json!("blocked");
+                receipt["reason"] = json!("inbox-changed");
+                return Ok(false);
+            }
+            commit.execute(
+                "UPDATE cycle_jobs SET state='committing',receipt=? WHERE job=?",
+                params![receipt.to_string(), j.id],
+            )?;
+            commit.commit()?;
+            Ok(true)
+        },
+    );
     let mut result = match outcome {
         Ok(result) => result,
+        Err(_) if runtime.as_ref().is_some_and(|h| h.trapped) => {
+            use delivery::Hooks;
+            let trial = runtime.as_ref().context("missing failed runtime")?;
+            trial.check_grant()?;
+            *reverted = learn::rollback(c, cfg, trial.digest(), true)?;
+            json!({"state":"adapter-error","feedback":{"code":"runtime-trap"}})
+        }
         Err(e) => {
             // After an authorized Git write, leave the receipt for reconciliation.
             if receipt["status"] != "allow" {
@@ -499,6 +520,12 @@ pub(super) fn dispatch(
             return Err(e.context("product delivery failed"));
         }
     };
+    if let Some(h) = runtime {
+        result["runtime"] = h.trace();
+    }
+    if let Some(flags) = flags {
+        result["flags"] = flags;
+    }
     result["job"] = json!(j.id);
     result["persona"] = json!(persona);
     if let Some(key) = result.get("candidate") {
