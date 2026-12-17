@@ -1314,15 +1314,15 @@ body.anim-paused .mascot-svg * {
   }
 }
 
-.report { margin: 0 0 12px; border: 1.5px solid var(--ink); border-radius: 7px;
-  background: var(--paper); color: var(--ink); padding: 10px; }
+.report { margin: 0 0 14px; border: 1.5px solid var(--ink); border-radius: 7px;
+  background: var(--paper); color: var(--ink); padding: 12px 14px; }
 .report .sectionhead { display: flex; align-items: baseline; justify-content: space-between;
-  gap: 8px; font-size: .7rem; }
+  gap: 8px; font-size: .7rem; line-height: 1.4; }
 .report .sectionhead h2 { margin: 0; font-size: .9rem; }
-.report-empty { margin-block: .7rem 0; font-size: .8rem; }
-.report-grid { margin: .7rem 0 0; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .6rem; }
+.report-empty { margin-block: .75rem 0; font-size: .8rem; line-height: 1.5; }
+.report-grid { margin: .75rem 0 0; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .75rem .8rem; }
 .report-grid div { min-width: 0; }
-.report-grid dt { font-size: .72rem; font-weight: 700; }
-.report-grid dd { margin: .15rem 0 0; font-size: .77rem; overflow-wrap: anywhere; }
+.report-grid dt { font-size: .72rem; font-weight: 700; line-height: 1.35; }
+.report-grid dd { margin: .2rem 0 0; font-size: .77rem; line-height: 1.45; overflow-wrap: anywhere; }
 .report-wide { grid-column: 1 / -1; }
-.report-counts { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: .3rem .8rem; }
+.report-counts { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: .35rem .85rem; line-height: 1.45; }
