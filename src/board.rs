@@ -422,4 +422,27 @@ mod tests {
         assert_eq!(report.last_at, "2026-12-11T10:02:00Z");
         Ok(())
     }
+
+    #[test]
+    fn last_imported_run_report_caps_event_counts_at_twelve_while_keeping_total() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let c = core::db(&dir.path().join("factory.sqlite"))?;
+        for idx in 1..=14usize {
+            let event = format!("ev_{idx:02}");
+            let at = format!("2026-12-11T11:00:{idx:02}Z");
+            c.execute(
+                "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+                params!["run-many-events", "harness", idx, at, event, "{}"],
+            )?;
+        }
+        let report = last_imported_run_report(&c)?.expect("report with 14 distinct events");
+        assert_eq!(report.run, "run-many-events");
+        assert_eq!(report.event_total, 14);
+        assert_eq!(report.last_event, "ev_14");
+        assert_eq!(report.last_at, "2026-12-11T11:00:14Z");
+        assert_eq!(report.event_counts.len(), 12);
+        assert_eq!(report.event_counts[0], ("ev_01".into(), 1));
+        assert_eq!(report.event_counts[11], ("ev_12".into(), 1));
+        Ok(())
+    }
 }
