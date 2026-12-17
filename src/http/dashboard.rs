@@ -1449,4 +1449,39 @@ mod tests {
         assert_eq!(&html[open + 1..close], "1");
         Ok(())
     }
+
+    #[test]
+    fn processing_report_omits_learned_rules_for_empty_or_whitespace_values() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let c = core::db(&path)?;
+        for (pos, at, event, details) in [
+            (
+                1,
+                "2026-12-12T09:00:00Z",
+                "run_start",
+                r#"{"learned_rule":""}"#,
+            ),
+            (
+                2,
+                "2026-12-12T09:00:05Z",
+                "lane_done",
+                r#"{"learned_rule":"   \t\n  "}"#,
+            ),
+        ] {
+            c.execute(
+                "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+                rusqlite::params!["run-blank-rule", "harness", pos, at, event, details],
+            )?;
+        }
+        let (state, report) = snapshot_with_report(&path, "", false, true)?;
+        let report = report.expect("processing report for run with blank learned_rule");
+        assert_eq!(report.run, "run-blank-rule");
+        assert_eq!(report.event_total, 2);
+        let html = render(&state, Some(&report), &core::demo()?, false, "");
+        assert!(html.contains("処理レポート"));
+        assert!(html.contains("run-blank-rule"));
+        assert!(!html.contains("学んだルール"));
+        Ok(())
+    }
 }
