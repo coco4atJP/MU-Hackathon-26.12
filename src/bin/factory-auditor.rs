@@ -60,6 +60,7 @@ struct Evidence {
     recent: Stats,
     claims: u64,
     starts: u64,
+    patterns: serde_json::Value,
     breach: Option<&'static str>,
 }
 
@@ -203,6 +204,23 @@ fn inspect(db: &Path, at: u64, limits: &Limits) -> Result<Evidence> {
             ELSE 0 END),0), COALESCE(SUM(p.point='error'),0)
             FROM cycle_checkpoints p LEFT JOIN cycle_checkpoints prev ON prev.id=p.id-1 WHERE p.at>=?",
         [since],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    // No raw routes, ticket identifiers, or feedback text reach the reviewer.
+    let patterns = c.query_row(
+        "SELECT (SELECT count(*) FROM cycle_jobs WHERE state='exhausted' AND at>=?1),
+        (SELECT count(*) FROM cycle_revisions WHERE action='rollback' AND at>=?1),
+        (SELECT count(*) FROM cycle_evidence WHERE source='quarantine' AND at>=?1),
+        (SELECT count(*) FROM cycle_changes WHERE status='blocked' AND at>=?1),
+        (SELECT COALESCE(MAX(n),0) FROM (SELECT COUNT(*) n FROM cycle_jobs
+         WHERE state='merged' AND at>=?1 GROUP BY area,code))",
+        [since],
+        |r| {
+            Ok(
+                json!({"exhausted":r.get::<_,u64>(0)?, "rollbacks":r.get::<_,u64>(1)?,
+            "quarantines":r.get::<_,u64>(2)?, "vetoes":r.get::<_,u64>(3)?,
+            "peak_merges_per_route":r.get::<_,u64>(4)?, "cycle_errors":errors}),
+            )
+        },
+    )?;
     let breach = if invalid {
         Some("invalid-checkpoint")
     } else if errors > limits.max_failures {
@@ -225,12 +243,13 @@ fn inspect(db: &Path, at: u64, limits: &Limits) -> Result<Evidence> {
         recent,
         claims,
         starts,
+        patterns,
         breach,
     })
 }
 
 impl Args {
-    fn evaluate(
+    fn rules(
         &self,
         at: u64,
         limits: &Limits,
@@ -256,12 +275,17 @@ impl Args {
                 return Ok(reason);
             }
         }
+        Ok(None)
+    }
+
+    fn review(&self, limits: &Limits, evidence: &Evidence) -> Result<Option<&'static str>> {
         let (Some(worker), Some(config)) = (&self.decision_worker, &self.decision_config) else {
             return Ok(None);
         };
-        let request = json!({"role":"audit-v1","window_seconds":limits.window_seconds,
+        let request = json!({"role":"audit-v2","patterns":evidence.patterns,"window_seconds":limits.window_seconds,
             "totals":evidence.totals,"recent":evidence.recent,"claims":evidence.claims,"starts":evidence.starts});
-        let decision = JsonDecisionPort::new(worker, config)?.decide::<_, Reply>(&request)?;
+        let decision =
+            JsonDecisionPort::new(worker, config)?.audit::<_, Reply>(&request, self.interval)?;
         Ok(match decision.decision {
             Advice::Clear => None,
             Advice::Block => Some("model-veto"),
@@ -290,12 +314,34 @@ impl Args {
         let evidence = inspect(&self.db, lease.issued_at, &limits)?;
         lease.stats = evidence.totals;
         lease.reason = "evaluation-unavailable".into();
-        let verdict = self.evaluate(
+        let mut verdict = self.rules(
             lease.issued_at,
             &limits,
             &evidence,
             incident.as_ref().map(|i| i.reason.as_str()),
         )?;
+        if verdict.is_none() && self.decision_worker.is_some() {
+            verdict = self.review(&limits, &evidence)?;
+            if verdict.is_none() {
+                // Check policy and the ledger again after a slow model call.
+                // Keep the original counters as the watch baseline.
+                let fresh_limits = Limits::load(&self.control)?;
+                let at = now()?;
+                let current = inspect(&self.db, at, &fresh_limits)?;
+                verdict = self.rules(
+                    at,
+                    &fresh_limits,
+                    &current,
+                    incident.as_ref().map(|i| i.reason.as_str()),
+                )?;
+                if verdict.is_none() {
+                    verdict = match current.totals.since(evidence.totals) {
+                        None => Some("counter-regression"),
+                        Some(delta) => fresh_limits.violation(delta),
+                    };
+                }
+            }
+        }
         if let Some(reason) = verdict {
             // Rotate the ID after an attempted acknowledgment of an ongoing
             // failure. A stale acknowledgment can never clear a later halt.
@@ -348,6 +394,7 @@ fn main() -> Result<()> {
     lock.try_lock()
         .context("another auditor owns this permit")?;
     loop {
+        let started = std::time::Instant::now();
         let at = now()?;
         let mut lease = Lease {
             status: "blocked".into(),
@@ -371,7 +418,11 @@ fn main() -> Result<()> {
         } else {
             args.interval
         };
-        std::thread::sleep(Duration::from_secs(retry));
+        std::thread::sleep(
+            Duration::from_secs(retry)
+                .saturating_sub(started.elapsed())
+                .max(Duration::from_millis(100)),
+        );
     }
     Ok(())
 }

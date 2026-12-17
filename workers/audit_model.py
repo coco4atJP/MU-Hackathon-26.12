@@ -6,12 +6,15 @@ import sys
 from model_http import config, decode, fetch_json, plain_completion, read_bounded
 
 STATS = {"attempts", "merges", "findings", "pending", "failures", "revisions"}
+PATTERNS = {"cycle_errors", "quarantines", "exhausted", "rollbacks", "vetoes", "peak_merges_per_route"}
 SYSTEM = (
     "You are the external operations auditor of a software factory. Examine recent "
     "activity within window_seconds, cumulative totals, and recent bulletin board "
     "claims and agent starts. Pending is a current gauge, not a count of events. Look for runaway "
     "attempts without merges, feedback floods, repeated failures, and excessive "
-    "changes to the factory itself. A finding alone is not a failure. You have no "
+    "changes to the factory itself. Examine the combination of exhausted jobs, "
+    "rollbacks, quarantines, vetoes, cycle errors and the most merges for one "
+    "route in this window. Repeated merges for the same problem may mean recurrence. A finding alone is not a failure. You have no "
     "tools or authority to approve changes. Return exactly one JSON object with "
     "a single decision key. Use clear for healthy, review for uncertainty requiring "
     "a human, block for runaway activity or inconsistent evidence."
@@ -24,11 +27,14 @@ def number(value):
 
 def payload(data, model):
     if (not isinstance(data, dict)
-            or set(data) != {"role", "window_seconds", "totals", "recent", "claims", "starts"}
-            or data["role"] != "audit-v1" or not number(data["window_seconds"])
+            or set(data) != {"role", "window_seconds", "totals", "recent", "claims", "starts", "patterns"}
+            or data["role"] != "audit-v2" or not number(data["window_seconds"])
             or not 1 <= data["window_seconds"] <= 86400 or not number(data["claims"])
             or not number(data["starts"])):
         raise ValueError("invalid audit context")
+    if (not isinstance(data["patterns"], dict) or set(data["patterns"]) != PATTERNS
+            or not all(map(number, data["patterns"].values()))):
+        raise ValueError("invalid patterns")
     for key in ("totals", "recent"):
         stats = data[key]
         if (not isinstance(stats, dict) or set(stats) != STATS
@@ -49,7 +55,7 @@ def main():
     except (ValueError, OSError, KeyError, TypeError):
         return 20
     try:
-        raw = fetch_json(url, headers, request, timeout=4)
+        raw = fetch_json(url, headers, request, timeout=43)
     except (ValueError, OSError, KeyError, TypeError):
         return 21
     try:

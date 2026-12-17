@@ -22,6 +22,7 @@ auditor = factory.with_name("factory-auditor")
 class Endpoint(BaseHTTPRequestHandler):
     verdict = "clear"
     seen = []
+    delay = False
 
     def log_message(self, *args):
         pass
@@ -29,6 +30,10 @@ class Endpoint(BaseHTTPRequestHandler):
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.seen.append(data)
+        if self.delay:
+            # The model returns "clear" after the operator has tightened the budget.
+            rules.write_text("max_revisions = 0\nwindow_seconds = 3600\n")
+            time.sleep(6.25)
         if self.path.endswith("/systemone"):
             value = {"answers": {"decision": {"choice": self.verdict}}}
         else:
@@ -133,7 +138,8 @@ with tempfile.TemporaryDirectory() as workdir, HTTPServer(("127.0.0.1", 0), Endp
     try:
         assert invoke([*args, *deep])["status"] == "allow"
         request = json.loads(Endpoint.seen[-1]["messages"][1]["content"])
-        assert set(request) == {"role", "window_seconds", "totals", "recent", "claims", "starts"}
+        assert set(request) == {"role", "window_seconds", "totals", "recent", "claims", "starts", "patterns"}
+        assert request["patterns"]["peak_merges_per_route"] == 1 and request["patterns"]["cycle_errors"] == 0
         assert request["totals"] == healthy["stats"] and "notes" not in str(request)
         assert invoke([*watch, *quick])["status"] == "allow"
         assert Endpoint.seen[-1]["state"]["role"] == "watch-v1"
@@ -154,6 +160,13 @@ with tempfile.TemporaryDirectory() as workdir, HTTPServer(("127.0.0.1", 0), Endp
         unavailable = invoke([*args, *deep])
         assert unavailable["status"] == "blocked" and unavailable["incident"] == veto["incident"]
         Endpoint.verdict = "clear"
+        assert invoke([*args, *deep])["status"] == "allow"
+        Endpoint.delay = True
+        slow_result = invoke([*args, *deep])
+        assert slow_result["reason"] == "revision-churn" and slow_result["status"] == "blocked", slow_result
+        Endpoint.delay = False
+        rules.unlink()
+        ack.write_text(slow_result["incident"])
         assert invoke([*args, *deep])["status"] == "allow"
     finally:
         server.shutdown()

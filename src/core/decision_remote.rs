@@ -25,6 +25,12 @@ impl JsonDecisionPort {
     pub fn decide<I: Serialize, O: DeserializeOwned>(&self, input: &I) -> Result<O> {
         self.0.call_bounded(input, Duration::from_secs(6))
     }
+
+    /// Slow review runs independently without extending the active lease.
+    pub fn audit<I: Serialize, O: DeserializeOwned>(&self, input: &I, interval: u64) -> Result<O> {
+        self.0
+            .call_bounded(input, Duration::from_secs(interval.clamp(1, 45)))
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
