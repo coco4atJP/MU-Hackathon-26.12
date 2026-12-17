@@ -36,7 +36,11 @@ fn success(result: Output) -> Value {
 #[test]
 fn first_clone_demo_is_offline_and_leaves_no_database() {
     let dir = tempfile::tempdir().unwrap();
-    let result = success(factory(dir.path(), &["demo"], None));
+    let output = factory(dir.path(), &["demo"], None);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let result = success(output);
+    assert!(stderr.contains("cargo run --locked -- dashboard"));
+    assert!(stderr.contains("http://127.0.0.1:8787/"));
     assert_eq!(result["collection"]["added"], 6);
     assert_eq!(result["before"]["policy"], "exact-v1");
     assert_eq!(result["evaluation"]["eligible"], true);
