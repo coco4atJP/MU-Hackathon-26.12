@@ -114,7 +114,13 @@ pub fn import(c: &mut Connection, path: &Path, run: Option<&str>) -> Result<Valu
         None => run_id(path)?,
     };
     ensure!(atom(run), "invalid run id");
-    let mut feed = BufReader::new(File::open(path)?);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("board.jsonl");
+    let mut feed = BufReader::new(
+        File::open(path).with_context(|| format!("failed to open board file {file_name}"))?,
+    );
     let t = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut added = 0;
     for pos in 1..=20_001 {
@@ -122,13 +128,18 @@ pub fn import(c: &mut Connection, path: &Path, run: Option<&str>) -> Result<Valu
         if raw.is_empty() {
             break;
         }
-        ensure!(pos <= 20_000, "board import exceeds size limit");
+        ensure!(
+            pos <= 20_000,
+            "board import exceeds size limit ({file_name})"
+        );
         if !raw.ends_with(b"\n") {
             break;
         }
         let event: Value = serde_json::from_slice(&raw)
-            .map_err(|_| anyhow::anyhow!("invalid board event at line {pos}"))?;
-        if publish(&t, run, "harness", pos, &event).with_context(|| format!("board line {pos}"))? {
+            .map_err(|_| anyhow::anyhow!("invalid board event in {file_name} at line {pos}"))?;
+        if publish(&t, run, "harness", pos, &event)
+            .with_context(|| format!("{file_name}: board line {pos}"))?
+        {
             added += 1;
         }
     }
@@ -443,6 +454,26 @@ mod tests {
         assert_eq!(report.event_counts.len(), 12);
         assert_eq!(report.event_counts[0], ("ev_01".into(), 1));
         assert_eq!(report.event_counts[11], ("ev_12".into(), 1));
+        Ok(())
+    }
+
+    #[test]
+    fn board_import_errors_include_file_name() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = core::db(&dir.path().join("factory.sqlite"))?;
+        let missing = dir.path().join("missing-board.jsonl");
+        let missing_err = import(&mut c, &missing, Some("run-missing"))
+            .unwrap_err()
+            .to_string();
+        assert!(missing_err.contains("missing-board.jsonl"));
+
+        let broken = dir.path().join("broken-board.jsonl");
+        std::fs::write(&broken, "{not-json}\n")?;
+        let broken_err = import(&mut c, &broken, Some("run-broken"))
+            .unwrap_err()
+            .to_string();
+        assert!(broken_err.contains("broken-board.jsonl"));
+        assert!(broken_err.contains("line 1"));
         Ok(())
     }
 }
