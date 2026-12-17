@@ -1164,6 +1164,10 @@ fn render(
     out
 }
 
+fn startup_banner(host: &str) -> String {
+    format!("Factory dashboard listening on http://{host}/ (ブラウザで開いてください)")
+}
+
 pub fn dashboard(
     path: &Path,
     port: u16,
@@ -1175,7 +1179,7 @@ pub fn dashboard(
     let replay = core::demo()?;
     let (server, host) = listen(Ipv4Addr::LOCALHOST, port)?;
     let aggregate = proxy.is_some();
-    eprintln!("Factory dashboard listening on http://{host}/");
+    eprintln!("{}", startup_banner(&host));
     for request in server.incoming_requests() {
         let (url, after) = request
             .url()
@@ -1448,5 +1452,12 @@ mod tests {
                 .context("missing kpi-queue end")?;
         assert_eq!(&html[open + 1..close], "1");
         Ok(())
+    }
+
+    #[test]
+    fn dashboard_startup_banner_includes_url_and_browser_hint() {
+        let banner = startup_banner("127.0.0.1:8787");
+        assert!(banner.contains("http://127.0.0.1:8787/"));
+        assert!(banner.contains("ブラウザで開いてください"));
     }
 }
