@@ -1401,7 +1401,7 @@ mod tests {
         assert_eq!(report.started_at, "2026-12-10T09:00:00+00:00");
         assert_eq!(
             report.event_counts,
-            vec![("run_start".into(), 1), ("lane_done".into(), 29)]
+            vec![("lane_done".into(), 29), ("run_start".into(), 1)]
         );
         let html = render(&state, Some(&report), &core::demo()?, false, "");
         assert!(html.contains("最後に取り込んだ Run"));
