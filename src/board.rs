@@ -322,3 +322,80 @@ pub fn stamp(meta: &Metadata) -> (u64, Option<SystemTime>, u64) {
     let identity = 0;
     (meta.len(), meta.modified().ok(), identity)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core;
+
+    #[test]
+    fn last_imported_run_report_tolerates_empty_and_non_json_details() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let c = core::db(&dir.path().join("factory.sqlite"))?;
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            params![
+                "run-raw",
+                "harness",
+                1,
+                "2026-12-10T09:00:00Z",
+                "run_start",
+                ""
+            ],
+        )?;
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            params![
+                "run-raw",
+                "harness",
+                2,
+                "2026-12-10T09:00:05Z",
+                "lane_done",
+                "not-json"
+            ],
+        )?;
+        let report = last_imported_run_report(&c)?.expect("report for run with non-json details");
+        assert_eq!(report.run, "run-raw");
+        assert_eq!(report.started_at, "2026-12-10T09:00:00Z");
+        assert_eq!(report.event_total, 2);
+        assert_eq!(report.last_event, "lane_done");
+        assert_eq!(report.last_at, "2026-12-10T09:00:05Z");
+        assert_eq!(
+            report.event_counts,
+            vec![("run_start".into(), 1), ("lane_done".into(), 1)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn last_imported_run_report_falls_back_started_at_and_keeps_event_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let c = core::db(&dir.path().join("factory.sqlite"))?;
+        for (pos, at, event) in [
+            (1, "2026-12-11T10:00:00Z", "verdict"),
+            (2, "2026-12-11T10:00:02Z", "lane_done"),
+            (3, "2026-12-11T10:00:04Z", "verdict"),
+            (4, "2026-12-11T10:00:06Z", "plan"),
+        ] {
+            c.execute(
+                "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+                params!["run-no-start", "harness", pos, at, event, "{}"],
+            )?;
+        }
+        let report = last_imported_run_report(&c)?.expect("report without run_start");
+        assert_eq!(report.run, "run-no-start");
+        assert_eq!(report.started_at, "2026-12-11T10:00:00Z");
+        assert_eq!(report.event_total, 4);
+        assert_eq!(report.last_event, "plan");
+        assert_eq!(report.last_at, "2026-12-11T10:00:06Z");
+        assert_eq!(
+            report.event_counts,
+            vec![
+                ("verdict".into(), 2),
+                ("lane_done".into(), 1),
+                ("plan".into(), 1),
+            ]
+        );
+        Ok(())
+    }
+}
