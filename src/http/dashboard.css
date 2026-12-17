@@ -1320,6 +1320,7 @@ body.anim-paused .mascot-svg * {
   gap: 8px; font-size: .7rem; }
 .report .sectionhead h2 { margin: 0; font-size: .9rem; }
 .report-empty { margin-block: .7rem 0; font-size: .8rem; }
+.report-empty-icon { margin-right: .35rem; }
 .report-grid { margin: .7rem 0 0; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .6rem; }
 .report-grid div { min-width: 0; }
 .report-grid dt { font-size: .72rem; font-weight: 700; }

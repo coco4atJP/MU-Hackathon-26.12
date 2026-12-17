@@ -433,7 +433,11 @@
     };
     body.replaceChildren();
     if (!report || typeof report !== "object") {
-      body.appendChild(make("p", "report-empty", "まだ処理記録がありません"));
+      const empty = make("p", "report-empty");
+      const icon = make("span", "report-empty-icon", "◎");
+      icon.setAttribute("aria-hidden", "true");
+      empty.append(icon, document.createTextNode("まだ処理記録がありません"));
+      body.appendChild(empty);
       return;
     }
 
