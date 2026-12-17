@@ -43,11 +43,14 @@ class Runtime(unittest.TestCase):
         self.data = json.loads(self.cfg.read_text())
         self.data["probes"] = self.data["probes"][:1]
         self.rt = {**evolution.settings(), "worker": str(ROOT / "workers/runtime_wasm.py"),
+                   "audit_permit": "audit.json",
                    "routes": [tools.ROUTE]}
         self.data["factory_runtime"] = self.rt
         self.source = self.root / "candidate.rs"
         self.source.write_text(SOURCE)
         self.cli = [FACTORY, "--db", self.db]
+        self.assertEqual(self.tick()["summary"]["state"], "paused")
+        self.assertEqual(self.audit()["status"], "allow")
 
     def tick(self, fail=False):
         demo.write_json(self.cfg, self.data)
@@ -72,6 +75,25 @@ class Runtime(unittest.TestCase):
     def approve(self, digest):
         (self.grants / digest).write_text(digest)
         self.assertEqual(self.candidate("allow"), digest)
+
+    def test_runtime_requires_fresh_independent_auditor(self):
+        path = self.root / "audit.json"
+        snapshot = json.loads(path.read_text())
+        for bad in (
+            {**snapshot, "expires_at": snapshot["issued_at"]},
+            {**snapshot, "incident": "review-required"},
+            {**snapshot, "status": "halt"},
+            dict(status="allow", reason="healthy", issued_at=snapshot["issued_at"],
+                 expires_at=snapshot["expires_at"], point="boot"),
+        ):
+            demo.write_json(path, bad)
+            stopped = self.tick()
+            self.assertEqual(stopped["summary"]["state"], "paused")
+            self.assertEqual(stopped["summary"]["attempts"], 0)
+        path.unlink()
+        self.assertEqual(self.tick()["summary"]["state"], "paused")
+        self.assertEqual(self.audit()["status"], "allow")
+        self.candidate()
 
     def test_synthesize_from_real_contrast_without_model_or_proposal(self):
         del self.rt["proposal"]
@@ -120,8 +142,12 @@ class Runtime(unittest.TestCase):
         delivery.write_text(before)
         (self.grants / current).unlink()
         self.assertIn(b"mismatch", self.tick(fail=True))
-        self.assertEqual(self.audit()["reason"], "inconsistent-revision")
+        halted = self.audit()
+        self.assertEqual(halted["reason"], "inconsistent-revision")
         (self.grants / current).write_text(current)
+        self.assertEqual(self.tick()["summary"]["state"], "paused")
+        (self.control / "audit-ack").write_text(halted["incident"])
+        self.assertEqual(self.audit()["status"], "allow")
         with sqlite3.connect(self.db) as conn:
             conn.execute("UPDATE cycle_changes SET proposed=proposed||' ' WHERE status='allow'")
             conn.execute("UPDATE cycle_revisions SET value=value||' '")

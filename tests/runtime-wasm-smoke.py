@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -44,13 +45,13 @@ CASES = [
 ]
 
 
-def call(source=BASE, cases=CASES, *, raw=None, reject=False, **extra):
+def call(source=BASE, cases=CASES, *, raw=None, reject=False, node=NODE, **extra):
     if raw is None:
         raw = json.dumps({"source": source, "cases": cases, **extra}, ensure_ascii=False).encode()
     with tempfile.TemporaryDirectory() as cwd:
         result = subprocess.run(
             [WORKER], input=raw, capture_output=True, cwd=cwd, timeout=14,
-            env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": cwd, "RUSTC": RUSTC, "NODE": NODE},
+            env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": cwd, "RUSTC": RUSTC, "NODE": str(node)},
         )
     if reject:
         if result.returncode != 22 or result.stdout or result.stderr:
@@ -65,6 +66,19 @@ def call(source=BASE, cases=CASES, *, raw=None, reject=False, **extra):
 
 
 class Runtime(unittest.TestCase):
+    def test_pinned_artifact_checked_before_node(self):
+        baseline = call()
+        candidate = call(EXAMPLE)
+        self.assertNotEqual(baseline["wasm_sha256"], candidate["wasm_sha256"])
+        self.assertEqual(call(EXAMPLE, expected_wasm_sha256=candidate["wasm_sha256"]), candidate)
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "node-started"
+            shim = Path(directory) / "node"
+            shim.write_text("#!/bin/sh\n: > " + shlex.quote(str(marker)) + "\nexit 22\n")
+            shim.chmod(0o700)
+            call(EXAMPLE, node=shim, expected_wasm_sha256=baseline["wasm_sha256"], reject=True)
+            self.assertFalse(marker.exists())
+
     def test_new_tools_and_routing(self):
         baseline = call()
         self.assertEqual(baseline["scores"], [0] * len(CASES))

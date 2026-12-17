@@ -52,12 +52,17 @@ struct Replay {
     correct: Vec<bool>,
 }
 
-fn replay(s: &Settings, source: &str, cases: &[Case]) -> Result<Replay> {
+fn replay(
+    s: &Settings,
+    source: &str,
+    cases: &[Case],
+    expected_wasm: Option<&str>,
+) -> Result<Replay> {
     let rows: Vec<_> = cases
         .iter()
         .flat_map(|c| [-1, 0, 1].map(|a| (c.point, c.attempt, c.prior, a, c.data.as_str())))
         .collect();
-    let output = s.run(source, &rows)?;
+    let output = s.run_pinned(source, &rows, expected_wasm)?;
     let mut correct = vec![];
     for (c, result) in cases.iter().zip(output.scores.as_chunks::<3>().0) {
         let action = if result[0] == 2 {
@@ -171,7 +176,12 @@ pub(in crate::core::cycle) fn evolve(c: &mut Connection, cfg: &Config) -> Result
     };
     let contract = s.contract(cfg)?;
     ensure!(cfg.permitted()?, "runtime replay paused");
-    let old = replay(s, &previous, &cases)?;
+    let old = replay(
+        s,
+        &previous,
+        &cases,
+        cfg.program.as_ref().map(|p| p.wasm.as_str()),
+    )?;
     if let Some(p) = &cfg.program {
         ensure!(
             p.wasm == old.wasm
@@ -181,7 +191,7 @@ pub(in crate::core::cycle) fn evolve(c: &mut Connection, cfg: &Config) -> Result
         );
     }
     ensure!(cfg.permitted()?, "runtime replay paused");
-    let (fixed, regressions, wasm) = match replay(s, &source, &cases) {
+    let (fixed, regressions, wasm) = match replay(s, &source, &cases, None) {
         Ok(new) => {
             let mut fixed = 0u32;
             let mut regressions = 0u32;

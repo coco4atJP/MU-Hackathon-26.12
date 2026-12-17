@@ -26,6 +26,35 @@ struct Permit {
     expires_at: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditPermit {
+    status: String,
+    reason: String,
+    issued_at: i64,
+    expires_at: i64,
+    incident: Value,
+    stats: Value,
+}
+
+fn audit_permitted(path: &Path, at: i64) -> bool {
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let permit = File::open(path)
+        .map_err(anyhow::Error::from)
+        .and_then(|f| read_json::<JsonObject<AuditPermit>>(f, 1024));
+    permit.is_ok_and(|JsonObject(p)| {
+        p.status == "allow"
+            && p.reason == "healthy"
+            && p.incident.is_null()
+            && p.stats.is_object()
+            && (0..=at).contains(&p.issued_at)
+            && at < p.expires_at
+            && p.expires_at - p.issued_at <= 121
+    })
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Verdict {
@@ -90,6 +119,13 @@ impl Config {
             Ok(_) => return Ok(false),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
+        }
+        if self
+            .factory_runtime
+            .as_ref()
+            .is_some_and(|r| !audit_permitted(&r.audit_permit, now()))
+        {
+            return Ok(false);
         }
         let Some(w) = &self.watch else {
             return Ok(true);

@@ -154,6 +154,12 @@ impl Config {
                 "heartbeat must be separate from control and permit"
             );
         }
+        if let (Some(runtime), Some(watch)) = (&cfg.factory_runtime, &cfg.watch) {
+            ensure!(
+                runtime.audit_permit != watch.permit && runtime.audit_permit != watch.heartbeat,
+                "runtime audit permit must be independent of the watchdog"
+            );
+        }
         for m in [&mut cfg.monitor_model, &mut cfg.strategy_model]
             .into_iter()
             .flatten()

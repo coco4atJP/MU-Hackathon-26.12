@@ -121,6 +121,7 @@ def setup(root, url, real_pi=None):
     settings.pop("proposal")
     workers = ROOT / "workers"
     settings.update({"worker": str(workers / "runtime_wasm.py"), "routes": [ROUTE], "scan": ROUTE,
+        "audit_permit": "audit.json",
         "brief": "Detect lost persistence, catch unsafe shared saves and seek help on retries.",
         **{name: {"worker": str(workers / f"runtime_{name}.py"), "config": name + ".json"}
            for name in ("pi", "decision", "model")}})
@@ -143,6 +144,8 @@ def run(root, factory, server):
             "--db", db, "--control", control, "--permit", root / "audit.json", "--once"]))
         assert report["status"] == "allow", report
 
+    assert tick()["summary"]["state"] == "paused"  # Initialize the ledger, without running work.
+    audit()
     first = tick()
     assert first["delivery"]["state"] == "review-rejected", first
     proposal, = first["changes"]

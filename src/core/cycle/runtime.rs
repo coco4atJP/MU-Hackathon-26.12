@@ -14,6 +14,7 @@ const BASE: &str = include_str!("../../../swarm/runtime.rs");
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Settings {
+    pub(super) audit_permit: PathBuf,
     worker: PathBuf,
     rustc: PathBuf,
     node: PathBuf,
@@ -87,7 +88,16 @@ impl Settings {
                 && self.scan.as_ref().is_none_or(|s| self.routes.contains(s)),
             "invalid runtime scope"
         );
-        for path in [&mut self.worker, &mut self.node, &mut self.rustc] {
+        ensure!(
+            !self.audit_permit.as_os_str().is_empty(),
+            "missing runtime audit permit path"
+        );
+        for path in [
+            &mut self.audit_permit,
+            &mut self.worker,
+            &mut self.node,
+            &mut self.rustc,
+        ] {
             *path = base.join(&*path);
         }
         for m in [&mut self.model, &mut self.pi, &mut self.decision]
@@ -104,12 +114,25 @@ impl Settings {
     }
 
     fn run(&self, source: &str, cases: &[Row<'_>]) -> Result<Output> {
+        self.run_pinned(source, cases, None)
+    }
+
+    fn run_pinned(
+        &self,
+        source: &str,
+        cases: &[Row<'_>],
+        expected: Option<&str>,
+    ) -> Result<Output> {
         ensure!(
             source.is_ascii() && (1..=8192).contains(&source.len()),
             "invalid runtime size"
         );
+        let mut request = json!({"source":source,"cases":cases});
+        if let Some(digest) = expected {
+            request["expected_wasm_sha256"] = json!(digest);
+        }
         let JsonObject(out): JsonObject<Output> = Worker::new(&self.worker)?.transport(
-            &json!({"source":source,"cases":cases}),
+            &request,
             Duration::from_secs(15),
             1 << 20,
             8192,
@@ -175,6 +198,7 @@ impl Settings {
             self.pi.is_some(),
             &self.rustc,
             &self.node,
+            &self.audit_permit,
             &bytes,
         ))?))
     }
@@ -295,7 +319,9 @@ impl<'a> Trial<'a> {
         let mut advice = -1;
         let action = loop {
             let row = [(point, self.attempt, self.prior, advice, data)];
-            let result = self.s.run(&self.program.source, &row);
+            let result = self
+                .s
+                .run_pinned(&self.program.source, &row, Some(&self.program.wasm));
             let Ok(out) = result else {
                 // A compiler outage must never silently remove a guard.
                 self.check_grant()?;

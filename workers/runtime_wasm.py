@@ -112,7 +112,11 @@ def evaluate():
     raw = sys.stdin.buffer.read((1 << 20) + 1)
     require(len(raw) <= 1 << 20)
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
-    require(isinstance(data, dict) and set(data) == {"source", "cases"})
+    require(isinstance(data, dict) and set(data) in (
+        {"source", "cases"}, {"source", "cases", "expected_wasm_sha256"}))
+    if "expected_wasm_sha256" in data:
+        expected = data["expected_wasm_sha256"]
+        require(isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected))
     check_source(data["source"])
     cases = data["cases"]
     require(isinstance(cases, list) and 1 <= len(cases) <= 192)
@@ -136,6 +140,8 @@ def evaluate():
         with open(Path(cwd, "runtime.wasm"), "rb") as module:
             wasm = module.read(262145)
         require(0 < len(wasm) <= 262144)
+        digest = hashlib.sha256(wasm).hexdigest()
+        require("expected_wasm_sha256" not in data or data["expected_wasm_sha256"] == digest)
         packet = {"wasm": base64.b64encode(wasm).decode("ascii"), "cases": cases}
         output = run([
             node, "--disable-wasm-trap-handler", "--max-old-space-size=32",
@@ -143,7 +149,7 @@ def evaluate():
         ], cwd, json.dumps(packet, ensure_ascii=False).encode("utf-8"), 2)
     scores = json.loads(output)
     require(isinstance(scores, list) and len(scores) == len(cases) and all(map(i32, scores)))
-    return {"scores": scores, "wasm_sha256": hashlib.sha256(wasm).hexdigest()}
+    return {"scores": scores, "wasm_sha256": digest}
 
 
 if __name__ == "__main__":
