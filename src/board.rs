@@ -398,4 +398,28 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn last_imported_run_report_prefers_first_run_start_over_earlier_events() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let c = core::db(&dir.path().join("factory.sqlite"))?;
+        for (pos, at, event) in [
+            (1, "2026-12-11T09:59:00Z", "plan"),
+            (2, "2026-12-11T10:00:00Z", "run_start"),
+            (3, "2026-12-11T10:01:00Z", "run_start"),
+            (4, "2026-12-11T10:02:00Z", "run_end"),
+        ] {
+            c.execute(
+                "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+                params!["run-with-starts", "harness", pos, at, event, "{}"],
+            )?;
+        }
+        let report = last_imported_run_report(&c)?.expect("report with multiple run_start events");
+        assert_eq!(report.run, "run-with-starts");
+        assert_eq!(report.started_at, "2026-12-11T10:00:00Z");
+        assert_eq!(report.event_total, 4);
+        assert_eq!(report.last_event, "run_end");
+        assert_eq!(report.last_at, "2026-12-11T10:02:00Z");
+        Ok(())
+    }
 }
