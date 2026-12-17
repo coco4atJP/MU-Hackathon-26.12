@@ -158,3 +158,10 @@ python3 examples/closed-loop/demo.py
 `pilot-serve` は固定サンプルを自動で拾い、検証・ローカルマージ・時間枠ごとのステージングまで実行します。GitHub Actions では、**Build Factory release candidate** と所有者専用の **Publish tested Factory release** を分け、 Factory 自体の検証済みバイナリを GitHub Releases に配布する別経路です。[ローカル実行と公開の手順](docs/factory-execution.md)
 
 実モデルの接続、疎通確認、サンプルの検証配布は [モデルを切り替えて接続する](docs/factory-execution.md#モデルを切り替えて接続する) を参照してください。
+
+## リポジトリ構成
+
+- [`src/`](src/) — Rust 製の Factory 本体（CLI、SQLite 収集・分類、自己改善サイクル、監視・監査、HTTP ダッシュボード）
+- [`workers/`](workers/) — モデル接続・方針評価・修正提案・監査を担う外部ワーカー群（Python / Node.js）
+- [`adapters/`](adapters/) — ブラウザおよび Node.js 向けのフィードバック・操作シグナル・短時間収録アダプター
+- [`fixtures/`](fixtures/) — 固定の評価ケース（`eval.json`）、サンプル入力（`example.jsonl`）、方針・信号設定ファイル群
