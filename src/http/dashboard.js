@@ -422,9 +422,15 @@
     }
   }
 
+  function shortRunId(run) {
+    const chars = Array.from(String(run ?? ""));
+    return chars.length > 16 ? `${chars.slice(0, 16).join("")}…` : chars.join("");
+  }
+
   function renderProcessingReport(report) {
     const body = $("processing-report-body");
     if (!body) return;
+    const runBadge = $("processing-report-run");
     const make = (tag, className, text) => {
       const el = document.createElement(tag);
       if (className) el.className = className;
@@ -433,8 +439,20 @@
     };
     body.replaceChildren();
     if (!report || typeof report !== "object") {
+      if (runBadge) {
+        runBadge.hidden = true;
+        runBadge.textContent = "";
+        runBadge.removeAttribute("title");
+      }
       body.appendChild(make("p", "report-empty", "まだ処理記録がありません"));
       return;
+    }
+    if (runBadge) {
+      const fullRun = String(report.run ?? "");
+      runBadge.hidden = !fullRun;
+      runBadge.textContent = shortRunId(fullRun);
+      if (fullRun) runBadge.title = fullRun;
+      else runBadge.removeAttribute("title");
     }
 
     const grid = make("dl", "report-grid");

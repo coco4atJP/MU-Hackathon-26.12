@@ -69,10 +69,33 @@ impl<'a> ProxyView<'a> {
     }
 }
 
+fn short_run_id(run: &str) -> String {
+    let mut chars = run.chars();
+    let prefix: String = chars.by_ref().take(16).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 fn render_processing_report(out: &mut String, report: Option<&board::ProcessingReport>) {
     out.push_str(
-        "<section aria-labelledby=\"processing-report\" class=\"report\"><div class=\"sectionhead\"><h2 id=\"processing-report\">処理レポート</h2><span>最後に取り込んだ Run</span></div><div id=\"processing-report-body\">",
+        "<section aria-labelledby=\"processing-report\" class=\"report\"><div class=\"sectionhead\"><h2 id=\"processing-report\">処理レポート",
     );
+    if let Some(report) = report {
+        let _ = write!(
+            out,
+            " <code id=\"processing-report-run\" class=\"report-run-short\" title=\"{}\">{}</code>",
+            escape(&report.run),
+            escape(&short_run_id(&report.run)),
+        );
+    } else {
+        out.push_str(
+            " <code id=\"processing-report-run\" class=\"report-run-short\" hidden></code>",
+        );
+    }
+    out.push_str("</h2><span>最後に取り込んだ Run</span></div><div id=\"processing-report-body\">");
     let Some(report) = report else {
         out.push_str("<p class=\"report-empty\">まだ処理記録がありません</p></div></section>");
         return;
@@ -1447,6 +1470,32 @@ mod tests {
                 .find("</text>")
                 .context("missing kpi-queue end")?;
         assert_eq!(&html[open + 1..close], "1");
+        Ok(())
+    }
+
+    #[test]
+    fn processing_report_heading_displays_short_run_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let c = core::db(&path)?;
+        let long_run = "plan-0123456789abcdef0123456789";
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![
+                long_run,
+                "harness",
+                1,
+                "2026-12-12T09:00:00Z",
+                "run_start",
+                "{}",
+            ],
+        )?;
+        let (state, report) = snapshot_with_report(&path, "", false, true)?;
+        let report = report.expect("processing report for long run id");
+        let html = render(&state, Some(&report), &core::demo()?, false, "");
+        assert!(html.contains(
+            "<code id=\"processing-report-run\" class=\"report-run-short\" title=\"plan-0123456789abcdef0123456789\">plan-0123456789a…</code>"
+        ));
         Ok(())
     }
 }
