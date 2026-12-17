@@ -2,6 +2,17 @@
 
 動いている製品へのフィードバックで製品を改善し、開発工程の失敗からは **工場の改善方法そのもの** を改善する。ハッカソン版は [Software RSI Factory の既存実装](https://github.com/coco4atJP/software-rsi-factory/commit/50239e49faa142b0e37c2829e7aecf20437dc8d3) を Rust 2024 に移植したものです。
 
+## 起動コマンド一覧
+
+| コマンド | 役割・主な出力先 |
+| --- | --- |
+| `cargo run --locked -- demo` | 一時DBで分類・評価・昇格・ロールバックを CLI 出力（JSON）で確認 |
+| `cargo run --locked -- dashboard` | 読み取り専用ダッシュボードを起動（既定: `http://127.0.0.1:8787/`） |
+| `cargo run --locked -- feedback-demo` | 製品デモの報告窓口を起動（既定: `http://127.0.0.1:8790/`） |
+| `cargo run --locked -- serve --runs local-runs` | 受信箱トリアージと Swarm ボードログの常駐取り込みを実行 |
+| `cargo run --locked -- swarm-demo` | 報告から差し戻し・修正・ローカルマージまでの縦切りサンプルを実行 |
+| `cargo run --locked -- cycle --config <設定ファイル>` | 監視・検証・統合を含む自己改善サイクルを実行（状態確認は `cycle-status`） |
+
 ## 掲示板から仕事を取り、工場そのものを改修する
 
 Swarm の中でテスト部署が問題を見つけ、開発担当が [掲示板](docs/board.md) から Issue を引き受けます。フィードバック部署が差し戻しや再発を次の改善に使います。監視と独立監査は Swarm の外で動作します。
