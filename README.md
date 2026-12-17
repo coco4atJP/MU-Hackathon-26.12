@@ -13,7 +13,7 @@ flowchart TD
         B --> D[開発担当]
         D --> V[テストとレビュー]
         V --> F[フィードバック部署]
-        F --> R[組織とスケジューラの改修案]
+        F --> R[ツール・実行手順・組織の改修案]
         F --> B
     end
     A[独立監査] --> M[高速監視]
@@ -39,6 +39,17 @@ python3 examples/closed-loop/evolution.py
 [デモと実運用の設定](docs/source.md)では、ノートの下書き消失をきっかけに [部署を再編](docs/topology.md) し、仕事の選び方を決める Rust ソースを再コンパイルします。固定候補と模擬承認を使い、再発時の修正、監査停止、コードの撤回まで実行します。API キーは不要です。
 
 [独立監査](docs/audit.md)では監視と監査を別プロセスで運用します。監査規則を変更対象から外し、権限と承認の性質を [Lean で検証](docs/proofs.md) します。
+
+## 新しい検査ツールを作り、Pi と Decision Model を呼び分ける
+
+[実行基盤の自己改修](docs/runtime.md)では、差し戻された修正と採用された修正から、モデルなしで JSON の検査関数を生成できます。モデルを接続すると、製品ファイルの巡回、提案担当の選択、テスト前とレビュー後の差分検査を行う Rust モジュールを設計できます。実行には管理者が内容を確認した版ごとの許可が必要です。
+
+```sh
+python3 tests/runtime-cycle-smoke.py Runtime.test_synthesize_from_real_contrast_without_model_or_proposal
+python3 examples/closed-loop/runtime_tools.py
+```
+
+2 行目では模擬モデル、模擬 Pi と実際の Git、Rust、Wasm を使います。元の検出器を外して再発を検出し、追加検査での差し戻しから Pi への切り替え、統合、撤回までを確認します。[実際の Pi CLI と判定モデルの設定](docs/runtime-adapters.md)も用意しています。
 
 ## 基本の自己改善を一周させる
 

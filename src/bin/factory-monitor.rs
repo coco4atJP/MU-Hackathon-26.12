@@ -3,7 +3,11 @@
 mod oversight;
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
-use mu_hackathon_26_12::core::{JsonDecisionPort, governance, read_json};
+use mu_hackathon_26_12::core::{
+    JsonDecisionPort,
+    governance::{self, JsonObject},
+    read_json, runtime_granted,
+};
 use oversight::{Lease, Limits, Stats, now, optional_text, publish};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -113,12 +117,14 @@ enum Target {
     Swarm,
     Topology,
     Factory,
+    Runtime,
     Product,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
+    #[serde(deserialize_with = "governance::string_enum")]
     target: Target,
     digest: String,
     fixed: u32,
@@ -138,6 +144,7 @@ enum Advice {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
+    #[serde(deserialize_with = "governance::string_enum")]
     decision: Advice,
 }
 
@@ -147,7 +154,7 @@ fn advice(input: &Receipt, port: &JsonDecisionPort) -> Result<Advice> {
         "regressions": input.regressions, "attempts": input.attempts,
         "path_count": input.paths.len()
     });
-    Ok(port.decide::<_, Reply>(&request)?.decision)
+    Ok(port.decide::<_, JsonObject<Reply>>(&request)?.0.decision)
 }
 
 #[derive(Debug, Serialize)]
@@ -188,20 +195,12 @@ fn check(input: &Receipt, control: &Path, port: Option<&JsonDecisionPort>) -> Re
         Target::Swarm => paths == &["swarm.json"],
         Target::Topology => paths == &["topology.json"],
         Target::Factory => paths == &["swarm/policy.rs"],
+        Target::Runtime => paths == &["swarm/runtime.rs"],
         Target::Product => {
             (1..=64).contains(&paths.len())
-                && paths.iter().collect::<BTreeSet<_>>().len() == paths.len()
-                && paths.iter().all(|p| {
-                    governance::valid_path(p)
-                        && !governance::control_path(p)
-                        && !p.eq_ignore_ascii_case("feedback.json")
-                        && !p.eq_ignore_ascii_case("swarm.json")
-                        && !p.eq_ignore_ascii_case("topology.json")
-                        && !p.eq_ignore_ascii_case("swarm/policy.rs")
-                        && !p.split('/').any(|s| {
-                            s.eq_ignore_ascii_case("lean") || s.eq_ignore_ascii_case("oversight")
-                        })
-                })
+                && paths.iter().all(|p| governance::product_path(p))
+                // A batch must address distinct files even on a case-folding filesystem.
+                && paths.iter().map(|p| p.to_ascii_lowercase()).collect::<BTreeSet<_>>().len() == paths.len()
         }
     };
     if !within_scope {
@@ -223,15 +222,19 @@ fn check(input: &Receipt, control: &Path, port: Option<&JsonDecisionPort>) -> Re
         Target::Feedback => policy.auto_feedback,
         Target::Swarm => policy.auto_swarm,
         Target::Topology => policy.auto_topology,
-        Target::Factory => false,
+        Target::Factory | Target::Runtime => false,
         Target::Product => policy.auto_product,
     };
     if auto && !matches!(advice, Some(Advice::Review)) {
         return result("allow", "automatic");
     }
-    if let Some(id) = optional_text(&control.join("approval"))?
-        && id.trim() == input.digest
-    {
+    // The runtime is re-authorized on every use. Transient approvals from
+    // other workflows cannot grant executable code a durable capability.
+    let approved = match input.target {
+        Target::Runtime => runtime_granted(control, &input.digest)?,
+        _ => optional_text(&control.join("approval"))?.is_some_and(|id| id.trim() == input.digest),
+    };
+    if approved {
         return result("allow", "operator-approved");
     }
     result("needs-approval", "operator-review")
@@ -244,7 +247,7 @@ struct Heartbeat {
     progress: u64,
     busy: bool,
     point: Option<String>,
-    stats: Option<Stats>,
+    stats: Option<JsonObject<Stats>>,
 }
 
 struct Settings {
@@ -271,7 +274,8 @@ impl Settings {
             let lease: Lease = optional_text(path)
                 .ok()
                 .flatten()
-                .and_then(|data| serde_json::from_str(&data).ok())
+                .and_then(|data| serde_json::from_str::<JsonObject<Lease>>(&data).ok())
+                .map(|v| v.0)
                 .ok_or("invalid-audit")?;
             if lease.status != "allow" || lease.reason != "healthy" || lease.incident.is_some() {
                 return Err("audit-halt");
@@ -311,7 +315,7 @@ impl Settings {
         if point == "error" {
             return Err("cycle-error");
         }
-        let stats = pulse.stats.ok_or("missing-stats")?;
+        let JsonObject(stats) = pulse.stats.ok_or("missing-stats")?;
         if stats.merges > stats.attempts || stats.failures > stats.attempts {
             return Err("inconsistent-counters");
         }
@@ -374,7 +378,8 @@ impl Watch {
                 cfg.heartbeat.symlink_metadata()?.is_file(),
                 "invalid heartbeat file"
             );
-            read_json(File::open(&cfg.heartbeat)?, 1024)
+            let JsonObject(pulse) = read_json(File::open(&cfg.heartbeat)?, 1024)?;
+            Ok(pulse)
         };
         let pulse = sample().map_err(|_| "invalid-heartbeat")?;
         let at = now().map_err(|_| "clock-error")?;
@@ -383,17 +388,24 @@ impl Watch {
         if let Some(port) = &cfg.decision {
             let request = json!({"role":"watch-v1", "point":pulse.point,"stats":pulse.stats});
             match port
-                .decide::<_, Reply>(&request)
+                .decide::<_, JsonObject<Reply>>(&request)
                 .map_err(|_| "model-unavailable")?
+                .0
                 .decision
             {
                 Advice::Clear => (),
                 Advice::Review => return Err("model-review"),
                 Advice::Block => return Err("model-veto"),
             }
-            // Never renew against an older operator or audit decision after a slow call.
+            // A model cannot override a new stop, malformed checkpoint or
+            // revoked audit lease that arrived during the call. A later
+            // sample can only shorten the originally calculated deadline.
             ready()?;
-            deadline = deadline.min(cfg.authorize(&pulse, now().map_err(|_| "clock-error")?)?);
+            let latest = sample().map_err(|_| "invalid-heartbeat")?;
+            let at = now().map_err(|_| "clock-error")?;
+            deadline = deadline
+                .min(self.observe(&latest, at, Instant::now(), cfg.max_age)?)
+                .min(cfg.authorize(&latest, at)?);
         }
         Ok((deadline, pulse.point))
     }
@@ -430,7 +442,7 @@ fn main() -> Result<()> {
                 .zip(decision_config)
                 .map(|(worker, config)| JsonDecisionPort::new(&worker, &config))
                 .transpose()?;
-            let input = read_json(io::stdin().lock(), 65536)?;
+            let JsonObject(input) = read_json(io::stdin().lock(), 65536)?;
             let decision = check(&input, &control, port.as_ref())?;
             println!("{}", serde_json::to_string(&decision)?);
         }

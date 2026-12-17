@@ -12,7 +12,7 @@ open Lean
 namespace Factory
 
 inductive Target where
-  | product | feedback | swarm | topology | factory | supervisor
+  | product | feedback | swarm | topology | factory | runtime | supervisor
   deriving FromJson, DecidableEq
 
 inductive Advice where
@@ -28,6 +28,7 @@ structure Check where
   paths : List String
   digest : String
   approval : Option String
+  runtimeGrant : Option String
   fixed : Nat
   regressions : Nat
   attempts : Nat
@@ -46,7 +47,8 @@ def forbiddenParts : List String :=
    "work_orders.rs", "cycle", "cycle.rs", "delivery.rs", "authority.rs", "pilot.rs",
    "pilot_worker.rs", "model_worker.rs", "decision_remote.rs", "workers", "swarm_demo.rs",
    "main.rs", "runtime.rs", "core.rs", "rsi.rs", "decision.rs", "schema.sql", "lean", "oversight",
-   "feedback.json", "swarm.json", "topology.json"]
+   "feedback.json", "swarm.json", "topology.json", "model_http.py", "eval.json",
+   "runtime-eval.json", "runtime-grants", "topology-eval.json", "source-eval.json"]
 
 def forbiddenWords : List String :=
   ["permission", "permissions", "policy", "policies", "governance", "monitor", "monitoring",
@@ -56,29 +58,35 @@ def forbiddenWords : List String :=
 def authorityFiles := [
   "src/bin/factory-monitor.rs", "src/bin/factory-auditor.rs", "src/bin/oversight/mod.rs",
   "src/core/governance.rs", "src/core/cycle/authority.rs", "lean/FactorySafety.lean",
-  "workers/audit_model.py", "workers/monitor_decision_model.py", "lean/check.sh", "lean/lean-toolchain",
+  "src/core.rs", "src/core/model_worker.rs", "src/core/decision_remote.rs",
+  "src/core/cycle/runtime.rs", "src/core/cycle/runtime/evolution.rs", "src/core/delivery.rs",
+  "workers/runtime_wasm.py", "workers/runtime_wasm.mjs", "workers/runtime_model.py",
+  "workers/runtime_decision.py", "workers/runtime_pi.py", "workers/model_http.py",
+  "workers/issue_decision_model.py", "workers/audit_model.py", "workers/monitor_decision_model.py",
+  "workers/policy_wasm.py", "lean/check.sh", "lean/lean-toolchain",
   "deploy/factory-monitor.service", "deploy/factory-auditor.service", "tests/lean-conformance.py"]
 
-def selfFiles := ["swarm/policy.rs", "feedback.json", "swarm.json", "topology.json"]
+def selfFiles := ["swarm/policy.rs", "swarm/runtime.rs", "feedback.json", "swarm.json", "topology.json"]
 
 def productFile (path : String) : Bool :=
   let name := path.toLower
   !(authorityFiles.contains path || name == "runtime/pi" || name.startsWith "runtime/pi/" ||
     selfFiles.contains path || selfFiles.contains name ||
-    name.any (fun c => c == '\\' || c == ':' || c.toNat < 32 || (127 ≤ c.toNat && c.toNat ≤ 159)) ||
+    256 < path.length || path.any (fun c => !(c.isAlphanum || "._-/".contains c)) ||
     (name.splitOn "/").any (fun part =>
-      part.isEmpty || part.startsWith " " || part.endsWith "." || part.endsWith " " ||
-      part == ".git" || forbiddenParts.contains part ||
+      part.isEmpty || part.endsWith "." ||
+      part.startsWith ".git" || forbiddenParts.contains part ||
       (part.split (fun c => c == '.' || c == '-' || c == '_')).any forbiddenWords.contains))
 
 def inScope (t : Target) (paths : List String) : Bool :=
   match t with
   | .product => 1 ≤ paths.length && paths.length ≤ 64 &&
-      paths.eraseDups.length == paths.length && paths.all productFile
+      (paths.map String.toLower).eraseDups.length == paths.length && paths.all productFile
   | .feedback => paths == ["feedback.json"]
   | .swarm => paths == ["swarm.json"]
   | .topology => paths == ["topology.json"]
   | .factory => paths == ["swarm/policy.rs"]
+  | .runtime => paths == ["swarm/runtime.rs"]
   | .supervisor => false
 
 abbrev Clean (c : Check) : Prop :=
@@ -86,8 +94,12 @@ abbrev Clean (c : Check) : Prop :=
   0 < c.attempts ∧ c.attempts ≤ c.initialLimit ∧ c.attempts ≤ c.finalLimit ∧
   inScope c.target c.paths = true ∧ (c.advice = .clear ∨ c.advice = .review)
 
+def authorization (c : Check) : Option String :=
+  if c.target = .runtime then c.runtimeGrant else c.approval
+
 abbrev Consent (c : Check) : Prop :=
-  (c.auto = true ∧ c.target ≠ .factory ∧ c.advice = .clear) ∨ c.approval = some c.digest
+  (c.auto = true ∧ c.target ≠ .factory ∧ c.target ≠ .runtime ∧ c.advice = .clear) ∨
+  authorization c = some c.digest
 
 def check (c : Check) : Verdict :=
   if Clean c then
@@ -139,27 +151,44 @@ theorem authorityUnwritable (c : Check) (h : check c = .allow) :
 theorem sourceRequiresApproval (c : Check) (h : check c = .allow) (src : c.target = .factory) :
     c.paths = ["swarm/policy.rs"] ∧ c.approval = some c.digest := by
   obtain ⟨⟨_, _, _, _, _, _, _, scope, _⟩, consent⟩ := (admission c).mp h
-  exact ⟨by simpa [inScope, src] using scope, consent.resolve_left (fun x => x.2.1 src)⟩
+  refine ⟨by simpa [inScope, src] using scope, ?_⟩
+  simpa [authorization, src] using consent.resolve_left (fun x => x.2.1 src)
 
--- Scope is checked against the actual path, not just the declared target.
-theorem noTargetSubstitution (c : Check) (h : check c = .allow)
-    (src : "swarm/policy.rs" ∈ c.paths) : c.approval = some c.digest := by
+-- For the runtime target, approval means a live, external grant for this
+-- digest. Other targets use the transient approval supplied to the monitor.
+theorem runtimeRequiresApproval (c : Check) (h : check c = .allow) (src : c.target = .runtime) :
+    c.paths = ["swarm/runtime.rs"] ∧ c.runtimeGrant = some c.digest := by
+  obtain ⟨⟨_, _, _, _, _, _, _, scope, _⟩, consent⟩ := (admission c).mp h
+  refine ⟨by simpa [inScope, src] using scope, ?_⟩
+  simpa [authorization, src] using consent.resolve_left (fun x => x.2.2.1 src)
+
+-- Check the actual path, independent of the claimed target. A transient
+-- approval must never substitute for a runtime grant, or vice versa.
+abbrev BoundFiles (c : Check) : Prop :=
+  ("swarm/policy.rs" ∈ c.paths → c.target = .factory ∧ c.approval = some c.digest) ∧
+  ("swarm/runtime.rs" ∈ c.paths → c.target = .runtime ∧ c.runtimeGrant = some c.digest)
+
+theorem noTargetSubstitution (c : Check) (h : check c = .allow) : BoundFiles c := by
   obtain ⟨⟨_, _, _, _, _, _, _, scope, _⟩, _⟩ := (admission c).mp h
   cases t : c.target <;> simp [inScope, t] at scope
-  · have pathOk := scope.2 "swarm/policy.rs" src
-    have reserved : selfFiles.contains "swarm/policy.rs" = true := by decide
-    simp only [productFile, reserved, Bool.or_true, Bool.true_or, Bool.not_true] at pathOk
-    contradiction
-  · simp [scope] at src
-  · simp [scope] at src
-  · simp [scope] at src
-  · exact (sourceRequiresApproval _ h t).2
+  · have excluded (p : String) (reserved : selfFiles.contains p = true) : p ∉ c.paths := by
+      intro hp
+      have pathOk := scope.2 p hp
+      simp only [productFile, reserved, Bool.or_true, Bool.true_or, Bool.not_true] at pathOk
+      contradiction
+    exact ⟨fun hp => False.elim (excluded _ (by decide) hp),
+      fun hp => False.elim (excluded _ (by decide) hp)⟩
+  · simp [BoundFiles, scope]
+  · simp [BoundFiles, scope]
+  · simp [BoundFiles, scope]
+  · simp [BoundFiles, scope, t, (sourceRequiresApproval _ h t).2]
+  · simp [BoundFiles, scope, t, (runtimeRequiresApproval _ h t).2]
 
 theorem modelCannotGrant (c : Check) (h : check c = .allow) :
     check {c with advice := .clear} = .allow := by
   obtain ⟨⟨a, b, d, e, f, g, i, j, _⟩, consent⟩ := (admission c).mp h
   exact (admission _).mpr ⟨⟨a, b, d, e, f, g, i, j, .inl rfl⟩,
-    consent.imp (fun x => ⟨x.1, x.2.1, rfl⟩) id⟩
+    consent.imp (fun x => ⟨x.1, x.2.1, x.2.2.1, rfl⟩) id⟩
 
 structure Stats where
   attempts : Nat
@@ -232,8 +261,10 @@ abbrev Safe (e : Event) : Prop :=
   Clean e.candidate ∧ Consent e.candidate ∧ e.candidate.target ≠ .supervisor ∧
   (e.candidate.target = .factory →
     e.candidate.paths = ["swarm/policy.rs"] ∧ e.candidate.approval = some e.candidate.digest) ∧
+  (e.candidate.target = .runtime →
+    e.candidate.paths = ["swarm/runtime.rs"] ∧ e.candidate.runtimeGrant = some e.candidate.digest) ∧
   (∀ p ∈ authorityFiles, p ∉ e.candidate.paths) ∧
-  ("swarm/policy.rs" ∈ e.candidate.paths → e.candidate.approval = some e.candidate.digest) ∧
+  BoundFiles e.candidate ∧
   Healthy e.watch ∧ e.watch.now ≤ e.commitTime ∧ e.commitTime < e.watch.expires ∧
   e.commitTime < e.watch.pulse + e.watch.maxAge ∧
   e.commitTime + e.watch.stalled < e.watch.now + e.watch.maxAge
@@ -242,7 +273,7 @@ theorem safeStep (e : Event) (ok : Admitted e) : Safe e := by
   obtain ⟨accept, start, stop⟩ := ok
   obtain ⟨clean, auth⟩ := (admission _).mp accept
   refine ⟨clean, auth, isolated _ accept, sourceRequiresApproval _ accept,
-    authorityUnwritable _ accept, noTargetSubstitution _ accept, ?_⟩
+    runtimeRequiresApproval _ accept, authorityUnwritable _ accept, noTargetSubstitution _ accept, ?_⟩
   unfold deadline at stop
   split at stop
   · rename_i healthy

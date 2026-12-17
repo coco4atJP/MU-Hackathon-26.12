@@ -196,6 +196,7 @@ struct CycleStatus {
     failures: Option<u64>,
     topology_version: Option<u64>,
     factory_version: Option<u64>,
+    runtime_version: Option<u64>,
     point: Option<CyclePoint>,
     permitted: Option<bool>,
 }
@@ -297,7 +298,7 @@ fn cycle_board(c: &Connection, visible_issues: &[Value]) -> Result<Option<Value>
         counts(
             c,
             "SELECT target,count(*) FROM cycle_changes WHERE status='needs-approval'
-          AND target IN ('feedback','swarm','topology','factory') GROUP BY target",
+          AND target IN ('feedback','swarm','topology','factory','runtime') GROUP BY target",
         )?
     } else {
         Counts::new()

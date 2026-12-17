@@ -4,6 +4,8 @@ mod authority;
 mod board;
 mod jobs;
 mod learn;
+mod runtime;
+pub use runtime::runtime_digest;
 mod source;
 mod topology;
 
@@ -86,6 +88,9 @@ struct Config {
     board_config: Option<PathBuf>,
     topology: Option<topology::Settings>,
     factory_source: Option<source::Settings>,
+    factory_runtime: Option<runtime::Settings>,
+    #[serde(skip)]
+    program: Option<runtime::Program>,
     #[serde(skip)]
     team: topology::Team,
     #[serde(skip)]
@@ -129,6 +134,9 @@ impl Config {
         if let Some(s) = &mut cfg.factory_source {
             s.resolve(base)?;
         }
+        if let Some(s) = &mut cfg.factory_runtime {
+            s.resolve(base, &cfg.routes)?;
+        }
         cfg.monitor = if cfg.monitor.as_os_str().is_empty() {
             std::env::current_exe()?.with_file_name("factory-monitor")
         } else {
@@ -144,6 +152,12 @@ impl Config {
             ensure!(
                 w.permit != w.heartbeat && !w.heartbeat.starts_with(&cfg.control),
                 "heartbeat must be separate from control and permit"
+            );
+        }
+        if let (Some(runtime), Some(watch)) = (&cfg.factory_runtime, &cfg.watch) {
+            ensure!(
+                runtime.audit_permit != watch.permit && runtime.audit_permit != watch.heartbeat,
+                "runtime audit permit must be independent of the watchdog"
             );
         }
         for m in [&mut cfg.monitor_model, &mut cfg.strategy_model]
@@ -231,7 +245,7 @@ fn summary(c: &Connection, state: &str, point: &str, permitted: bool) -> Result<
     summary["at"] = json!(now());
     summary["point"] = json!(point);
     summary["permitted"] = json!(permitted);
-    for target in ["feedback", "swarm", "topology", "factory"] {
+    for target in ["feedback", "swarm", "topology", "factory", "runtime"] {
         summary[format!("{target}_version")] = json!(c.query_row(
             "SELECT COUNT(*) FROM cycle_revisions WHERE target=?",
             [target],
@@ -334,19 +348,24 @@ fn tick(
     let progress = tick * 10;
     cfg.heartbeat(c, progress, false, "boot")?;
     if !cfg.permitted()? {
-        return Ok(json!({"summary":summary(c,"paused","boot",false)?}));
+        let retired = runtime::retire_revoked(c, cfg)?;
+        return Ok(json!({"summary":summary(c,"paused","boot",false)?,"reverted":retired}));
     }
     summary(c, "running", "boot", true)?;
     // Restore the last known-good source before running any candidate code.
     let mut reverted = learn::revert(c, cfg)?;
+    cfg.program = runtime::load(c, cfg)?;
     cfg.team = topology::load(c, cfg)?;
     cfg.ranks = source::start(c, cfg, &mut reverted)?;
     cfg.checkpoint(c, progress + 1, "probe")?;
-    let probes = learn::explore(c, cfg)?;
+    let mut probes = learn::explore(c, cfg)?;
+    if let Some(finding) = runtime::scan(c, cfg, &mut reverted)? {
+        probes.push(finding);
+    }
     cfg.checkpoint(c, progress + 2, "triage")?;
     sync_with_model(c, model)?;
     cfg.checkpoint(c, progress + 3, "board")?;
-    let delivery = jobs::dispatch(c, cfg, model.classifier_id(), progress + 4)?;
+    let delivery = jobs::dispatch(c, cfg, model.classifier_id(), progress + 4, &mut reverted)?;
     cfg.checkpoint(c, progress + 5, "learn")?;
     let mut changes = learn::improve(c, cfg)?;
     cfg.checkpoint(c, progress + 6, "evolve")?;
@@ -362,6 +381,12 @@ fn tick(
         } else {
             source::evolve(c, cfg)?
         };
+        if !changed && source["status"] != "allow" {
+            let runtime = runtime::evolve(c, cfg)?;
+            if !runtime.is_null() {
+                changes.push(runtime);
+            }
+        }
         if !source.is_null() {
             changes.push(source);
         }

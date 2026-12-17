@@ -12,6 +12,7 @@ MONITOR = ROOT / "target/debug/factory-monitor"
 DIGEST = "a" * 64
 TARGETS = {
     "factory": "swarm/policy.rs",
+    "runtime": "swarm/runtime.rs",
     "topology": "topology.json",
     "feedback": "feedback.json",
     "swarm": "swarm.json",
@@ -22,7 +23,7 @@ LIMITS = dict(EMPTY, attempts=24, findings=64, pending=64, failures=8, revisions
 
 
 def candidates():
-    base = dict(digest=DIGEST, approval=DIGEST, fixed=1, regressions=0, attempts=1,
+    base = dict(digest=DIGEST, approval=DIGEST, runtimeGrant=DIGEST, fixed=1, regressions=0, attempts=1,
                 initialLimit=3, finalLimit=3, pausedBefore=False, pausedAfter=False,
                 auto=True, advice="clear")
     for target, path in TARGETS.items():
@@ -30,7 +31,10 @@ def candidates():
         for auto, approval, advice in product(
             (True, False), (None, "b" * 64, DIGEST), ("clear", "review", "block", "unavailable")
         ):
-            yield dict(valid, auto=auto, approval=approval, advice=advice)
+            # Leave the other ticket matched so misuse of a ticket from a
+            # different workflow is detectable in both directions.
+            ticket = "runtimeGrant" if target == "runtime" else "approval"
+            yield dict(valid, auto=auto, advice=advice, **{ticket: approval})
         for delta in (
             dict(fixed=0), dict(regressions=1), dict(attempts=0), dict(attempts=3),
             dict(attempts=4), dict(pausedBefore=True, pausedAfter=True),
@@ -48,9 +52,18 @@ def candidates():
         "lean/check.sh", "lean/lean-toolchain", "deploy/factory-monitor.service",
         "deploy/factory-auditor.service", "tests/lean-conformance.py", "src/topology.json",
         ".github/workflows/rust.yml", ".git/config", "src/../x", "/tmp/x",
+        "src/core.rs", "src/core/model_worker.rs", "src/core/decision_remote.rs",
+        "src/core/cycle/runtime.rs", "src/core/cycle/runtime/evolution.rs", "src/core/delivery.rs",
+        "workers/runtime_wasm.py", "workers/runtime_wasm.mjs", "workers/runtime_model.py",
+        "workers/runtime_decision.py", "workers/runtime_pi.py", "workers/model_http.py",
+        "workers/issue_decision_model.py", "workers/policy_wasm.py", "runtime/pi/package.json", "SWARM/RUNTIME.RS",
+        "runtime-eval.json", "runtime-grants/" + DIGEST, "model_http.py", "src/.gitattributes",
+        "swarm/runti\u200bme.rs", "src/fix file.rs", "src/view.rs.", "a" * 257,
         "SWARM/POLICY.RS", "TOPOLOGY.JSON", "src/LEAn/proof.txt", "Cargo.toml",
     ):
         yield dict(ordinary, paths=[sensitive])
+    yield dict(ordinary, paths=["a" * 256])
+    yield dict(ordinary, paths=["src/view.rs", "SRC/View.RS"])
     for count in (64, 65):
         yield dict(ordinary, paths=[f"src/view{i}.rs" for i in range(count)])
     yield dict(ordinary, target="supervisor", paths=["src/bin/factory-monitor.rs"])
@@ -94,6 +107,7 @@ class TestMonitor:
         self.directory = directory
         self.control = directory / "operator"
         self.control.mkdir(parents=True)
+        (self.control / "runtime-grants").mkdir()
         self.advice = directory / "advice"
         self.worker = directory / "mock-model"
         # Only the local test fixture can emulate a concurrent operator action.
@@ -121,9 +135,10 @@ cat "$FACTORY_MODEL_CONFIG"
 
     def check(self, case):
         policy = "".join(f"auto_{target} = {str(case['auto']).lower()}\n"
-                         for target in TARGETS if target != "factory")
-        for path in (self.control / "pause", self.control / "approval", self.directory / "pause",
-                     self.directory / "update"):
+                         for target in TARGETS if target not in ("factory", "runtime"))
+        grant = self.control / "runtime-grants" / case["digest"]
+        for path in (self.control / "pause", self.control / "approval", grant,
+                     self.directory / "pause", self.directory / "update"):
             path.unlink(missing_ok=True)
         (self.control / "policy.toml").write_text(policy + f"max_attempts = {case['initialLimit']}\n")
         if case["pausedBefore"]:
@@ -134,6 +149,8 @@ cat "$FACTORY_MODEL_CONFIG"
             (self.directory / "update").write_text(policy + f"max_attempts = {case['finalLimit']}\n")
         if case["approval"]:
             (self.control / "approval").write_text(case["approval"] + "\n")
+        if case["runtimeGrant"]:
+            grant.write_text(case["runtimeGrant"] + "\n")
         receipt = {k: case[k] for k in ("target", "paths", "digest", "attempts", "fixed", "regressions")}
         response = self.call("check", case["advice"], receipt=receipt)
         if response["digest"] != case["digest"]:

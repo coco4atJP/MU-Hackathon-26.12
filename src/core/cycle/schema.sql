@@ -35,3 +35,9 @@ CREATE TABLE IF NOT EXISTS cycle_checkpoints(
     permitted INTEGER NOT NULL CHECK(permitted IN(0,1)),snapshot TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS cycle_checkpoints_at ON cycle_checkpoints(at);
+CREATE TABLE IF NOT EXISTS cycle_runtime_trials(
+    evidence TEXT NOT NULL, design TEXT NOT NULL, at INTEGER NOT NULL,
+    PRIMARY KEY(evidence,design)
+);
+CREATE TABLE IF NOT EXISTS cycle_runtime_cutoff(id INTEGER PRIMARY KEY CHECK(id=1),seq INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS cycle_runtime_scan(route TEXT PRIMARY KEY,failed INTEGER NOT NULL);

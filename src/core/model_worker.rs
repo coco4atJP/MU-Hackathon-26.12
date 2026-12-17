@@ -69,7 +69,7 @@ impl Worker {
         self.transport(request, Duration::from_secs(55), 16384, 8192, &[])
     }
 
-    fn transport<I: Serialize, O: serde::de::DeserializeOwned>(
+    pub(crate) fn transport<I: Serialize, O: serde::de::DeserializeOwned>(
         &self,
         request: &I,
         deadline: Duration,

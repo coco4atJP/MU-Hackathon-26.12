@@ -3,7 +3,12 @@
 mod oversight;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use mu_hackathon_26_12::core::JsonDecisionPort;
+use mu_hackathon_26_12::core::{
+    JsonDecisionPort,
+    cycle::runtime_digest,
+    governance::{self, JsonObject},
+    runtime_granted,
+};
 use oversight::{Lease, Limits, Stats, now, optional_text, publish};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -36,6 +41,7 @@ struct Args {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
+    #[serde(deserialize_with = "governance::string_enum")]
     decision: Advice,
 }
 
@@ -66,9 +72,11 @@ struct Evidence {
 
 // Recompute independently. Don't use the controller's summary or trust the
 // heartbeat for change counts. No database handles survive the model call.
-fn source_integrity(c: &Connection) -> Result<bool> {
+fn source_integrity(c: &Connection, control: &Path) -> Result<bool> {
     use mu_hackathon_26_12::core::sha;
-    let mut stmt=c.prepare("SELECT digest,previous,proposed,evidence,assessment FROM cycle_changes WHERE target='factory' AND status IN ('allow','reverted')")?;
+    let mut stmt=c.prepare("SELECT digest,previous,proposed,evidence,assessment,target,
+        digest IS (SELECT r.digest FROM cycle_revisions r JOIN cycle_changes c ON r.digest=c.digest WHERE r.target='runtime' AND r.action='promote' AND c.status='allow' ORDER BY r.version DESC LIMIT 1)
+        FROM cycle_changes WHERE target IN ('factory','runtime') AND status IN ('allow','reverted')")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let (digest, previous, proposed, evidence, raw): (String, String, String, String, String) = (
@@ -79,18 +87,25 @@ fn source_integrity(c: &Connection) -> Result<bool> {
             row.get(4)?,
         );
         let a: serde_json::Value = serde_json::from_str(&raw)?;
-        let measured = sha(&serde_json::to_vec(&(
-            "source-v1",
-            &a["contract"],
-            &a["product"],
-            &a["parent"],
-            previous,
-            &proposed,
-            evidence,
-            &a["suite"],
-            &a["wasm_sha256"],
-            &a["base_wasm_sha256"],
-        ))?);
+        let measured = if row.get::<_, String>(5)? == "runtime" {
+            if row.get::<_, bool>(6)? && !runtime_granted(control, &digest)? {
+                return Ok(false);
+            }
+            runtime_digest(&previous, &proposed, &evidence, &a)?
+        } else {
+            sha(&serde_json::to_vec(&(
+                "source-v1",
+                &a["contract"],
+                &a["product"],
+                &a["parent"],
+                previous,
+                &proposed,
+                evidence,
+                &a["suite"],
+                &a["wasm_sha256"],
+                &a["base_wasm_sha256"],
+            ))?)
+        };
         if measured != digest || a["source_sha256"] != sha(proposed.as_bytes()) {
             return Ok(false);
         }
@@ -98,7 +113,7 @@ fn source_integrity(c: &Connection) -> Result<bool> {
     Ok(true)
 }
 
-fn inspect(db: &Path, at: u64, limits: &Limits) -> Result<Evidence> {
+fn inspect(db: &Path, control: &Path, at: u64, limits: &Limits) -> Result<Evidence> {
     ensure!(db.symlink_metadata()?.is_file(), "missing database");
     let mut conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(Duration::from_millis(750))?;
@@ -170,7 +185,7 @@ fn inspect(db: &Path, at: u64, limits: &Limits) -> Result<Evidence> {
     let bad_revision: bool = c.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM cycle_revisions r LEFT JOIN cycle_changes c ON r.digest=c.digest
-             WHERE r.target NOT IN ('feedback','swarm','topology','factory')
+             WHERE r.target NOT IN ('feedback','swarm','topology','factory','runtime')
                 OR r.target IS NOT c.target OR r.slot IS NOT c.slot
                 OR c.status NOT IN ('allow','reverted')
                 OR json_extract(c.assessment,'$.fixed') IS NULL
@@ -181,11 +196,12 @@ fn inspect(db: &Path, at: u64, limits: &Limits) -> Result<Evidence> {
                 OR COALESCE(json_extract(c.assessment,'$.attempts'),0) NOT BETWEEN 1 AND 8
                 OR json_array_length(c.assessment,'$.paths') IS NOT 1
                 OR json_extract(c.assessment,'$.paths[0]') IS NOT
-                     CASE r.target WHEN 'factory' THEN 'swarm/policy.rs' ELSE r.target||'.json' END
+                     CASE r.target WHEN 'factory' THEN 'swarm/policy.rs' WHEN 'runtime' THEN 'swarm/runtime.rs' ELSE r.target||'.json' END
                 OR r.action NOT IN ('promote','rollback')
                 OR (r.action='promote' AND r.value IS NOT c.proposed)
                 OR (r.action='rollback' AND (c.status!='reverted' OR r.value IS NOT c.previous))
-                OR (r.target='factory' AND c.reason!='operator-approved')
+                OR (r.target IN ('factory','runtime') AND c.reason!='operator-approved')
+                OR (r.target='runtime' AND r.slot!='swarm/runtime.rs')
          )",
         [],
         |r| r.get(0),
@@ -227,7 +243,7 @@ fn inspect(db: &Path, at: u64, limits: &Limits) -> Result<Evidence> {
         Some("cycle-failures")
     } else if bad_merge || totals.merges > totals.attempts {
         Some("inconsistent-merge")
-    } else if bad_revision || !source_integrity(&c)? {
+    } else if bad_revision || !source_integrity(&c, control)? {
         Some("inconsistent-revision")
     } else if unqualified {
         Some("ineligible-owner")
@@ -260,7 +276,7 @@ impl Args {
             return Ok(evidence.breach);
         }
         if let Some(data) = optional_text(&self.permit.with_added_extension("baseline"))? {
-            let prior: Lease = serde_json::from_str(&data)?;
+            let JsonObject(prior): JsonObject<Lease> = serde_json::from_str(&data)?;
             if prior.issued_at > at {
                 return Ok(Some("clock-reversed"));
             }
@@ -284,8 +300,9 @@ impl Args {
         };
         let request = json!({"role":"audit-v2","patterns":evidence.patterns,"window_seconds":limits.window_seconds,
             "totals":evidence.totals,"recent":evidence.recent,"claims":evidence.claims,"starts":evidence.starts});
-        let decision =
-            JsonDecisionPort::new(worker, config)?.audit::<_, Reply>(&request, self.interval)?;
+        let decision = JsonDecisionPort::new(worker, config)?
+            .audit::<_, JsonObject<Reply>>(&request, self.interval)?
+            .0;
         Ok(match decision.decision {
             Advice::Clear => None,
             Advice::Block => Some("model-veto"),
@@ -296,7 +313,7 @@ impl Args {
     fn scan(&self, lease: &mut Lease) -> Result<()> {
         let halt = self.permit.with_added_extension("halt");
         let incident = optional_text(&halt)?
-            .map(|s| serde_json::from_str::<Incident>(&s))
+            .map(|s| serde_json::from_str::<JsonObject<Incident>>(&s).map(|v| v.0))
             .transpose()?;
         let mut acknowledged = false;
         if let Some(ref incident) = incident {
@@ -311,7 +328,7 @@ impl Args {
         lease.reason = "invalid-rules".into();
         let limits = Limits::load(&self.control)?;
         lease.reason = "unreadable-ledger".into();
-        let evidence = inspect(&self.db, lease.issued_at, &limits)?;
+        let evidence = inspect(&self.db, &self.control, lease.issued_at, &limits)?;
         lease.stats = evidence.totals;
         lease.reason = "evaluation-unavailable".into();
         let mut verdict = self.rules(
@@ -327,7 +344,7 @@ impl Args {
                 // Keep the original counters as the watch baseline.
                 let fresh_limits = Limits::load(&self.control)?;
                 let at = now()?;
-                let current = inspect(&self.db, at, &fresh_limits)?;
+                let current = inspect(&self.db, &self.control, at, &fresh_limits)?;
                 verdict = self.rules(
                     at,
                     &fresh_limits,

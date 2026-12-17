@@ -119,7 +119,7 @@ pub(super) fn explore(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
     for p in selected {
         ensure!(cfg.permitted()?, "probe permission expired");
         let current = p.current(c)?;
-        let (ticket, owner) = board::service(c, cfg, Some(p))?;
+        let (ticket, owner) = board::service(c, cfg, Some((&p.id, &p.area, &p.code)))?;
         let result = probe(&cfg.team, p, None, &current);
         let outcome = match &result {
             Ok(true) => "finding",
@@ -469,12 +469,19 @@ pub(super) fn rollback(
         t.execute("UPDATE cycle_changes SET status='superseded' WHERE target='factory' AND status='needs-approval'",[])?;
         t.execute("INSERT OR REPLACE INTO cycle_source_cutoff VALUES(1,(SELECT COALESCE(MAX(id),0) FROM cycle_evidence))",[])?;
     }
+    if target == "runtime" {
+        runtime::retire(&t)?;
+    }
     if quarantine {
         record(
             &t,
             "quarantine",
             "factory",
-            "source-runtime",
+            if target == "runtime" {
+                "runtime-trap"
+            } else {
+                "source-runtime"
+            },
             &format!("trap-{digest}"),
             &json!({"digest":digest}),
         )?;

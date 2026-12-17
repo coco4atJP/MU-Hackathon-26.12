@@ -107,11 +107,12 @@ test(
           department TEXT, at INTEGER, event TEXT, owner TEXT, detail TEXT);
         CREATE TABLE cycle_changes(target TEXT, status TEXT, proposed TEXT);
         INSERT INTO cycle_changes VALUES('factory','needs-approval','private-mark');
+        INSERT INTO cycle_changes VALUES('runtime','needs-approval','private-mark');
       `);
       const now = Math.floor(Date.now() / 1000);
       const cycle = {
         at: now, state: "running", point: "dispatch", permitted: true,
-        feedback_version: 1, swarm_version: 2, topology_version: 3, factory_version: 4,
+        feedback_version: 1, swarm_version: 2, topology_version: 3, factory_version: 4, runtime_version: 2,
         findings: 8, attempts: 6, failures: 2, merges: 4, pending: 2,
       };
       sqlite.prepare("INSERT INTO cycle_status VALUES(1,?)").run(JSON.stringify(cycle));
@@ -163,10 +164,11 @@ test(
       assert.match(await page.locator("#board-active").innerText(), /editor\/symptom-1/);
       assert.match(await page.locator("#board-events").innerText(), /テスト · tester/);
       assert.match(await page.locator("#board-events").innerText(), /フィードバック · triage/);
-      assert.match(await page.locator("#board-approvals").innerText(), /Factory 1件/);
+      assert.match(await page.locator("#board-approvals").innerText(), /Factory 1件.*実行基盤 1件/);
       assert.equal(await page.locator("#cycle-point").innerText(), "dispatch");
       assert.equal(await page.locator("#cycle-permit").innerText(), "許可");
       assert.equal(await page.locator('[data-cycle="factory_version"]').innerText(), "4");
+      assert.equal(await page.locator('[data-cycle="runtime_version"]').innerText(), "2");
       assert.equal(await page.locator('[data-cycle="topology_version"]').innerText(), "3");
       assert.equal(await page.locator("#kpi-swarm").textContent(), "1");
       const state = await fetch(`${base}/api/status`).then((res) => res.json());

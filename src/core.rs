@@ -141,3 +141,44 @@ pub fn demo() -> Result<serde_json::Value> {
         "after":after,"rollback":rollback,"restored":report(&c)?}),
     )
 }
+
+/// Runtime grants survive restarts outside the controller's writable ledger.
+/// A matching row or a product approval in SQLite is never sufficient.
+pub fn runtime_granted(control: &Path, digest: &str) -> Result<bool> {
+    use std::{
+        fs::File,
+        io::{ErrorKind, Read},
+    };
+    ensure!(
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+        "invalid runtime digest"
+    );
+    ensure!(
+        control.symlink_metadata()?.is_dir(),
+        "invalid control directory"
+    );
+    let dir = control.join("runtime-grants");
+    let grant = dir.join(digest);
+    for (path, directory) in [(&dir, true), (&grant, false)] {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            info => {
+                let info = info?;
+                ensure!(
+                    if directory {
+                        info.is_dir()
+                    } else {
+                        info.is_file() && info.len() <= 128
+                    },
+                    "invalid runtime grant"
+                );
+            }
+        }
+    }
+    let mut value = String::new();
+    File::open(grant)?.take(129).read_to_string(&mut value)?;
+    Ok(value.len() <= 128 && value.trim() == digest)
+}

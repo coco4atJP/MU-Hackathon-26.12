@@ -78,3 +78,9 @@ jobs:
           python3 tests/source-smoke.py
           python3 tests/export-policy-smoke.py
           python3 examples/closed-loop/evolution.py
+      - name: Build and exercise generated Rust tools and runtime integrations
+        run: |
+          python3 tests/runtime-wasm-smoke.py
+          python3 tests/runtime-adapters-smoke.py
+          python3 tests/runtime-cycle-smoke.py
+          python3 examples/closed-loop/runtime_tools.py

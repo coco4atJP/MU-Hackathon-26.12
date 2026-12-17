@@ -1065,6 +1065,7 @@ fn render_cycle(out: &mut String, cycle: &Value) {
         ("swarm_version", "担当版"),
         ("topology_version", "組織版"),
         ("factory_version", "Factory版"),
+        ("runtime_version", "実行基盤版"),
         ("findings", "発見"),
         ("attempts", "試行"),
         ("failures", "失敗"),

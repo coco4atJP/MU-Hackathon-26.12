@@ -541,7 +541,7 @@
     $("sub-verified").textContent = `実行 ${totals.running}`;
     $("sub-err").textContent = `予約 ${totals.claimed} · 承認待 ${totals.waiting}`;
     $("sub-err").setAttribute("fill", totals.waiting ? "#932400" : "#4a515c");
-    const targets = { feedback: "探索", swarm: "担当", topology: "組織", factory: "Factory" };
+    const targets = { feedback: "探索", swarm: "担当", topology: "組織", factory: "Factory", runtime: "実行基盤" };
     const pending = Object.keys(targets)
       .filter((target) => board.approvals[target] > 0)
       .map((target) => `${targets[target]} ${board.approvals[target]}件`);

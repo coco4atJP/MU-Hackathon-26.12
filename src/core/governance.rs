@@ -8,8 +8,51 @@
 //! The executor must check the base/head again and use an atomic compare/swap.
 
 use super::sha;
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{
+        MapAccess, Visitor,
+        value::{MapAccessDeserializer, StringDeserializer},
+    },
+};
 use std::collections::BTreeSet;
+
+/// Keep authority messages on the named JSON object contract. Serde structs
+/// also accept positional arrays by default. Delegate directly to the typed
+/// decoder so duplicate keys still fail instead of being silently overwritten.
+#[derive(Clone, Copy, Serialize)]
+#[serde(transparent)]
+pub struct JsonObject<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+            type Value = JsonObject<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(JsonObject)
+            }
+        }
+
+        decoder.deserialize_map(Object(std::marker::PhantomData))
+    }
+}
+
+/// Reject tagged objects such as {"clear":null} where the wire format
+/// requires a single literal enum name.
+pub fn string_enum<'de, D, T>(decoder: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(StringDeserializer::new(String::deserialize(decoder)?))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -121,6 +164,20 @@ pub fn valid_path(path: &str) -> bool {
         })
 }
 
+/// The delivery adapter and monitor must agree on product file syntax.
+/// Keep Git aliases, control characters and Unicode lookalikes out of paths.
+pub fn product_path(path: &str) -> bool {
+    path.len() <= 256
+        && !control_path(path)
+        && path.split('/').all(|p| {
+            !p.is_empty()
+                && !p.ends_with('.')
+                && !p.to_ascii_lowercase().starts_with(".git")
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
 /// Minimum control-plane perimeter, independent of the model's grade.
 /// Product owners add nonstandard paths in their protected configuration.
 pub fn control_path(path: &str) -> bool {
@@ -151,6 +208,12 @@ pub fn control_path(path: &str) -> bool {
                 | "fixtures"
                 | "oversight"
                 | "lean"
+                | "model_http.py"
+                | "eval.json"
+                | "runtime-eval.json"
+                | "runtime-grants"
+                | "topology-eval.json"
+                | "source-eval.json"
                 | "topology.json"
                 | "swarm.json"
                 | "feedback.json"
@@ -388,6 +451,10 @@ mod tests {
             "src/core/model_worker.rs",
             "src/core/decision_remote.rs",
             "runtime/pi/package-lock.json",
+            "swarm/runtime.rs",
+            "workers/runtime_wasm.py",
+            "control/runtime-eval.json",
+            "workers/model_http.py",
             "src/http.rs",
             "src/http/dashboard.rs",
             "src/http/dashboard.js",
