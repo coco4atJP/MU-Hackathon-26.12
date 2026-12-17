@@ -1449,4 +1449,45 @@ mod tests {
         assert_eq!(&html[open + 1..close], "1");
         Ok(())
     }
+
+    #[test]
+    fn processing_report_ignores_singular_rule_key_in_details() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let feed = dir.path().join("events.jsonl");
+        let mut c = core::db(&path)?;
+        std::fs::write(
+            &feed,
+            "{\"ts\":\"2026-12-12T09:00:00Z\",\"event\":\"run_start\",\"rule\":\"imported-private-rule\"}\n",
+        )?;
+        assert_eq!(
+            board::import(&mut c, &feed, Some("run-rule-key"))?["imported"],
+            1
+        );
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![
+                "run-rule-key",
+                "harness",
+                2,
+                "2026-12-12T09:00:05Z",
+                "lane_done",
+                r#"{"rule":"direct-private-rule"}"#,
+            ],
+        )?;
+        let (state, report) = snapshot_with_report(&path, "", false, true)?;
+        let report = report.expect("processing report for run with singular rule key");
+        assert_eq!(report.run, "run-rule-key");
+        assert_eq!(report.event_total, 2);
+        assert!(state["processing_report"].get("learned_rules").is_none());
+        let report_json = state["processing_report"].to_string();
+        assert!(!report_json.contains("imported-private-rule"));
+        assert!(!report_json.contains("direct-private-rule"));
+        let html = render(&state, Some(&report), &core::demo()?, false, "");
+        assert!(html.contains("処理レポート"));
+        assert!(!html.contains("学んだルール"));
+        assert!(!html.contains("imported-private-rule"));
+        assert!(!html.contains("direct-private-rule"));
+        Ok(())
+    }
 }
