@@ -192,7 +192,7 @@ pub(crate) fn last_imported_run_report(c: &Connection) -> Result<Option<Processi
     )?;
     let mut q = c.prepare(
         "SELECT event, COUNT(*) FROM swarm_board WHERE run=?1
-         GROUP BY event ORDER BY MIN(seq) LIMIT 12",
+         GROUP BY event ORDER BY COUNT(*) DESC, MIN(seq) ASC LIMIT 12",
     )?;
     let event_counts = q
         .query_map([&run], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -443,6 +443,39 @@ mod tests {
         assert_eq!(report.event_counts.len(), 12);
         assert_eq!(report.event_counts[0], ("ev_01".into(), 1));
         assert_eq!(report.event_counts[11], ("ev_12".into(), 1));
+        Ok(())
+    }
+
+    #[test]
+    fn last_imported_run_report_sorts_event_counts_descending_with_appearance_tiebreak()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let c = core::db(&dir.path().join("factory.sqlite"))?;
+        for (pos, event) in [
+            (1, "run_start"),
+            (2, "plan"),
+            (3, "lane_done"),
+            (4, "verdict"),
+            (5, "lane_done"),
+            (6, "plan"),
+            (7, "lane_done"),
+        ] {
+            let at = format!("2026-12-11T12:00:{pos:02}Z");
+            c.execute(
+                "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+                params!["run-count-sort", "harness", pos, at, event, "{}"],
+            )?;
+        }
+        let report = last_imported_run_report(&c)?.expect("report sorted by event count");
+        assert_eq!(
+            report.event_counts,
+            vec![
+                ("lane_done".into(), 3),
+                ("plan".into(), 2),
+                ("run_start".into(), 1),
+                ("verdict".into(), 1),
+            ]
+        );
         Ok(())
     }
 }
