@@ -1326,3 +1326,8 @@ body.anim-paused .mascot-svg * {
 .report-grid dd { margin: .15rem 0 0; font-size: .77rem; overflow-wrap: anywhere; }
 .report-wide { grid-column: 1 / -1; }
 .report-counts { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: .3rem .8rem; }
+
+@media (max-width: 670px) {
+  .report .sectionhead { flex-wrap: wrap; gap: 4px 8px; }
+  .report-grid { grid-template-columns: 1fr; }
+}
