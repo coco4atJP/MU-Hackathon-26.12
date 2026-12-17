@@ -1461,4 +1461,109 @@ mod tests {
         assert!(banner.contains("http://127.0.0.1:8787/"));
         assert!(banner.contains("ブラウザで開いてください"));
     }
+
+    #[test]
+    fn dashboard_escapes_html_special_chars_in_run_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let c = core::db(&path)?;
+        let raw_run = r#"<marker>"x"</marker>&'test'"#;
+        let escaped_run = "&lt;marker&gt;&quot;x&quot;&lt;/marker&gt;&amp;&#39;test&#39;";
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![
+                raw_run,
+                "harness",
+                1,
+                "2026-12-12T09:00:00Z",
+                "run_start",
+                "{}",
+            ],
+        )?;
+        let (state, report) = snapshot_with_report(&path, "", false, true)?;
+        let report = report.expect("processing report for run with html special chars");
+        assert_eq!(report.run, raw_run);
+        let html = render(&state, Some(&report), &core::demo()?, false, "");
+        assert!(!html.contains(raw_run));
+        assert!(html.contains(&format!("<code>{escaped_run}</code>")));
+        assert!(html.contains(&format!("· {escaped_run}</div>")));
+        assert!(html.contains(&format!(" {escaped_run} run_start</span>")));
+        Ok(())
+    }
+
+    #[test]
+    fn processing_report_omits_learned_rules_for_empty_or_whitespace_values() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let c = core::db(&path)?;
+        for (pos, at, event, details) in [
+            (
+                1,
+                "2026-12-12T09:00:00Z",
+                "run_start",
+                r#"{"learned_rule":""}"#,
+            ),
+            (
+                2,
+                "2026-12-12T09:00:05Z",
+                "lane_done",
+                r#"{"learned_rule":"   \t\n  "}"#,
+            ),
+        ] {
+            c.execute(
+                "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+                rusqlite::params!["run-blank-rule", "harness", pos, at, event, details],
+            )?;
+        }
+        let (state, report) = snapshot_with_report(&path, "", false, true)?;
+        let report = report.expect("processing report for run with blank learned_rule");
+        assert_eq!(report.run, "run-blank-rule");
+        assert_eq!(report.event_total, 2);
+        let html = render(&state, Some(&report), &core::demo()?, false, "");
+        assert!(html.contains("処理レポート"));
+        assert!(html.contains("run-blank-rule"));
+        assert!(!html.contains("学んだルール"));
+        Ok(())
+    }
+
+    #[test]
+    fn processing_report_ignores_singular_rule_key_in_details() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let feed = dir.path().join("events.jsonl");
+        let mut c = core::db(&path)?;
+        std::fs::write(
+            &feed,
+            "{\"ts\":\"2026-12-12T09:00:00Z\",\"event\":\"run_start\",\"rule\":\"imported-private-rule\"}\n",
+        )?;
+        assert_eq!(
+            board::import(&mut c, &feed, Some("run-rule-key"))?["imported"],
+            1
+        );
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![
+                "run-rule-key",
+                "harness",
+                2,
+                "2026-12-12T09:00:05Z",
+                "lane_done",
+                r#"{"rule":"direct-private-rule"}"#,
+            ],
+        )?;
+        let (state, report) = snapshot_with_report(&path, "", false, true)?;
+        let report = report.expect("processing report for run with singular rule key");
+        assert_eq!(report.run, "run-rule-key");
+        assert_eq!(report.event_total, 2);
+        assert!(state["processing_report"].get("learned_rules").is_none());
+        let report_json = state["processing_report"].to_string();
+        assert!(!report_json.contains("imported-private-rule"));
+        assert!(!report_json.contains("direct-private-rule"));
+        let html = render(&state, Some(&report), &core::demo()?, false, "");
+        assert!(html.contains("処理レポート"));
+        assert!(!html.contains("学んだルール"));
+        assert!(!html.contains("imported-private-rule"));
+        assert!(!html.contains("direct-private-rule"));
+        Ok(())
+    }
 }

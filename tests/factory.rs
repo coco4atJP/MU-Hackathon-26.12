@@ -173,6 +173,49 @@ fn reads_complete_board_prefix_without_prompt_or_replays() {
         "one"
     );
 }
+fn board_import_enforces_allowlist_and_ignores_unknown_events() {
+    let mut c = db();
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("board.jsonl");
+    let lines = [
+        json!({
+            "ts": "2026-12-10T00:00:00Z",
+            "event": "verdict",
+            "lane": "worker-1",
+            "verdict": "passed",
+            "elapsed_s": 1.5,
+            "ok": true,
+            "lanes": ["alpha", "bad lane", "beta"],
+            "role": "has space",
+            "learned_rule": "private-rule",
+            "learned_rules": ["private-rule-1", "private-rule-2"],
+        })
+        .to_string(),
+        json!({
+            "ts": "2026-12-10T00:01:00Z",
+            "event": "unknown_event",
+            "lane": "worker-1",
+        })
+        .to_string(),
+    ];
+    std::fs::write(&log, format!("{}\n", lines.join("\n"))).unwrap();
+    assert_eq!(
+        board::import(&mut c, &log, Some("run-allow")).unwrap()["imported"],
+        1
+    );
+    let items = board::read(&c, Some("run-allow"), 0, 10, false).unwrap();
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item["lane"], "worker-1");
+    assert_eq!(item["verdict"], "passed");
+    assert_eq!(item["elapsed_s"], 1.5);
+    assert_eq!(item["ok"], true);
+    assert_eq!(item["lanes"], json!(["alpha", "beta"]));
+    assert!(item.get("role").is_none());
+    assert!(item.get("learned_rule").is_none());
+    assert!(item.get("learned_rules").is_none());
+}
+#[test]
 #[test]
 fn merge_and_release_are_separate_same_revision_checks() {
     let mut merge = json!({"queue":"backlog","reviewed_head":"old","checked_head":"new","required_checks_green":true,"authorized":true});
