@@ -1449,4 +1449,33 @@ mod tests {
         assert_eq!(&html[open + 1..close], "1");
         Ok(())
     }
+
+    #[test]
+    fn dashboard_escapes_html_special_chars_in_run_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let c = core::db(&path)?;
+        let raw_run = r#"<script>alert("x")</script>&'test'"#;
+        let escaped_run = "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&amp;&#39;test&#39;";
+        c.execute(
+            "INSERT INTO swarm_board(run,origin,position,at,event,details) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![
+                raw_run,
+                "harness",
+                1,
+                "2026-12-12T09:00:00Z",
+                "run_start",
+                "{}",
+            ],
+        )?;
+        let (state, report) = snapshot_with_report(&path, "", false, true)?;
+        let report = report.expect("processing report for run with html special chars");
+        assert_eq!(report.run, raw_run);
+        let html = render(&state, Some(&report), &core::demo()?, false, "");
+        assert!(!html.contains(raw_run));
+        assert!(html.contains(&format!("<code>{escaped_run}</code>")));
+        assert!(html.contains(&format!("· {escaped_run}</div>")));
+        assert!(html.contains(&format!(" {escaped_run} run_start</span>")));
+        Ok(())
+    }
 }
