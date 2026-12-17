@@ -173,6 +173,7 @@ fn reads_complete_board_prefix_without_prompt_or_replays() {
         "one"
     );
 }
+#[test]
 fn board_import_enforces_allowlist_and_ignores_unknown_events() {
     let mut c = db();
     let tmp = tempfile::tempdir().unwrap();
@@ -215,7 +216,6 @@ fn board_import_enforces_allowlist_and_ignores_unknown_events() {
     assert!(item.get("learned_rule").is_none());
     assert!(item.get("learned_rules").is_none());
 }
-#[test]
 #[test]
 fn merge_and_release_are_separate_same_revision_checks() {
     let mut merge = json!({"queue":"backlog","reviewed_head":"old","checked_head":"new","required_checks_green":true,"authorized":true});
