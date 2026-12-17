@@ -229,7 +229,7 @@ pub(super) fn start(c: &mut Connection, cfg: &Config, reverted: &mut Value) -> R
             ensure!(cfg.permitted()?, "policy recovery paused");
             settings.run(BASE, &features(c, cfg, &cfg.team)?.cases)?;
             ensure!(cfg.permitted()?, "policy recovery paused");
-            *reverted = learn::rollback(c, &digest, true)?;
+            *reverted = learn::rollback(c, cfg, &digest, true)?;
             eprintln!("isolated invalid scoring revision {digest}: {e:#}");
             prepare(c, cfg)
         }
@@ -448,6 +448,7 @@ pub(super) fn evolve(c: &mut Connection, cfg: &Config) -> Result<Value> {
         tx.execute("INSERT INTO cycle_revisions(target,slot,value,digest,action,at) VALUES('factory',?,?,?,'promote',?)",params![SLOT,source,digest,now()])?;
         tx.execute("INSERT OR REPLACE INTO cycle_source_cutoff VALUES(1,(SELECT COALESCE(MAX(id),0) FROM cycle_evidence))",[])?;
     }
+    cfg.refresh(&tx)?;
     tx.commit()?;
     Ok(
         json!({"target":"factory","status":decision.status,"reason":decision.reason,"slot":SLOT,"digest":digest,"fixed":fixed,"regressions":regressions,"wasm_sha256":wasm}),

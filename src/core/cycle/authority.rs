@@ -31,11 +31,23 @@ pub(super) struct Verdict {
 }
 
 impl Config {
-    pub(super) fn checkpoint(&self, c: &Connection, progress: u64, point: &str) -> Result<()> {
+    pub(super) fn checkpoint(
+        &self,
+        c: &Connection,
+        progress: u64,
+        point: &'static str,
+    ) -> Result<()> {
         self.heartbeat(c, progress, true, point)?;
         ensure!(self.permitted()?, "checkpoint {point}: permission revoked");
         summary(c, "running", point, true)?;
         Ok(())
+    }
+
+    // Make new counters visible before the auditor can observe a committed
+    // write. Reusing the progress number does not reset the stall watchdog.
+    pub(super) fn refresh(&self, c: &Connection) -> Result<()> {
+        let (progress, busy, point) = self.pulse.get();
+        self.heartbeat(c, progress, busy, point)
     }
 
     pub(super) fn heartbeat(
@@ -43,8 +55,9 @@ impl Config {
         c: &Connection,
         progress: u64,
         busy: bool,
-        point: &str,
+        point: &'static str,
     ) -> Result<()> {
+        self.pulse.set((progress, busy, point));
         if let Some(w) = &self.watch {
             let mut file =
                 tempfile::NamedTempFile::new_in(w.heartbeat.parent().context("heartbeat parent")?)?;

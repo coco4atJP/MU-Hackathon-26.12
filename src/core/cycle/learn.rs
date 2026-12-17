@@ -180,6 +180,7 @@ pub(super) fn explore(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
             false,
             &json!({"probe":p.id,"outcome":outcome,"event":id}),
         )?;
+        cfg.refresh(&t)?;
         t.commit()?;
     }
     Ok(findings)
@@ -247,6 +248,7 @@ fn consider(
         t.execute("UPDATE cycle_changes SET status='superseded' WHERE target=? AND slot=? AND status='needs-approval'",
             [candidate.target,candidate.slot])?;
     }
+    cfg.refresh(&t)?;
     t.commit()?;
     Ok(Some(
         json!({"target":candidate.target,"slot":candidate.slot,"status":decision.status,"reason":decision.reason,"digest":digest,"fixed":fixed,"regressions":regressions}),
@@ -418,7 +420,7 @@ pub(super) fn revert(c: &mut Connection, cfg: &Config) -> Result<Value> {
         "invalid rollback ticket"
     );
     let data = fs::read_to_string(path)?;
-    rollback(c, data.trim(), false)
+    rollback(c, cfg, data.trim(), false)
 }
 
 // A rollback appends a receipt of the undone revision, not the identity of
@@ -436,7 +438,12 @@ pub(super) fn current(c: &Connection, target: &str, slot: &str) -> Result<String
     Ok(digest)
 }
 
-pub(super) fn rollback(c: &mut Connection, digest: &str, quarantine: bool) -> Result<Value> {
+pub(super) fn rollback(
+    c: &mut Connection,
+    cfg: &Config,
+    digest: &str,
+    quarantine: bool,
+) -> Result<Value> {
     let t = c.transaction()?;
     let (target, key, value, state): (String, String, String, String) = t
         .query_row(
@@ -472,6 +479,7 @@ pub(super) fn rollback(c: &mut Connection, digest: &str, quarantine: bool) -> Re
             &json!({"digest":digest}),
         )?;
     }
+    cfg.refresh(&t)?;
     t.commit()?;
     Ok(json!({"target":target,"slot":key,"digest":digest,"quarantined":quarantine}))
 }

@@ -89,7 +89,23 @@ fn publish<'a>(
             "agent-tester"
         }
         .to_owned();
-        let key = sha(&serde_json::to_vec(&(&cfg.product, r.key(), ids))?);
+        // A policy-only update can retire an approval without changing the
+        // evidence set. Chain the next identity to the retired job, including
+        // when the policy switches back. Preserve all pre-board IDs otherwise.
+        let retired:Option<String>=c.query_row(
+            "SELECT job FROM cycle_jobs WHERE area=? AND code=? AND state='superseded' ORDER BY rowid DESC LIMIT 1",
+            params![r.area,r.code],|row|row.get(0)).optional()?;
+        let key = if let Some(retired) = retired {
+            sha(&serde_json::to_vec(&(
+                &cfg.product,
+                r.key(),
+                ids,
+                inputs(c, r)?,
+                retired,
+            ))?)
+        } else {
+            sha(&serde_json::to_vec(&(&cfg.product, r.key(), ids))?)
+        };
         // Preserve the existing budget even when observations arrive during a retry.
         let active:Option<String>=c.query_row("SELECT job FROM cycle_jobs WHERE area=? AND code=? AND state IN ('running','committing','queued','waiting') ORDER BY rowid LIMIT 1",
             [&r.area,&r.code],|row|row.get(0)).optional()?;
@@ -353,6 +369,7 @@ fn finish(
             )?;
         }
     }
+    cfg.refresh(&t)?;
     t.commit()?;
     Ok(())
 }
@@ -441,6 +458,7 @@ pub(super) fn dispatch(
         "INSERT OR REPLACE INTO cycle_attempts VALUES(?,?,?,'running','{}',?)",
         params![j.id, n, persona, now()],
     )?;
+    cfg.refresh(&tx)?;
     tx.commit()?;
     let mut receipt = Value::Null;
     let outcome = delivery::run_cached(&r.delivery, &issue, &cfg.cache, |change| {

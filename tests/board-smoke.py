@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "examples/closed-loop"))
@@ -55,6 +56,76 @@ class Board(unittest.TestCase):
         tickets = self.board()["tickets"]
         item, = [t for t in tickets if t["state"] in {"open", "claimed", "waiting"}]
         return item
+
+    def test_policy_only_change_reposts_same_evidence_and_requires_fresh_approval(self):
+        (self.control / "policy.toml").write_text("auto_product = false\n")
+        self.tick()
+        seen = set()
+        for policy in ("timeout-alias-v2", "exact-v1", None):
+            ticket = self.current()["ticket"]
+            self.assertNotIn(ticket, seen)
+            seen.add(ticket)
+            self.board("claim", ticket, "storage")
+            receipt = self.tick()["delivery"]["receipt"]
+            self.assertEqual(receipt["status"], "needs-approval")
+            self.assertEqual(self.head(), self.base)
+            (self.control / "approval").write_text(receipt["digest"])
+            if policy:
+                with sqlite3.connect(self.db) as c:
+                    c.execute("UPDATE config SET policy=? WHERE slot=1", (policy,))
+                self.tick()
+                self.tick()
+                self.assertEqual(self.board()["open"], 1)
+                self.assertEqual(self.board()["waiting"], 0)
+        self.assertEqual(self.tick()["delivery"]["state"], "merged")
+
+    def test_audit_during_proposal_sees_the_committed_attempt(self):
+        self.config.pop("manual_claims")
+        self.config["routes"][0]["personas"] = ["storage"]
+        self.config["watch"] = {"permit": "permit.json", "heartbeat": "pulse.json"}
+        demo.write_json(self.cfg, self.config)
+        self.assertEqual(self.tick()["summary"]["state"], "paused")
+        worker = self.root / "propose.py"
+        lines = worker.read_text().splitlines(keepends=True)
+        lines.insert(1, """
+import pathlib, time
+here = pathlib.Path(__file__).parent
+(here / "ready").touch()
+for _ in range(600):
+    if (here / "go").exists():
+        break
+    time.sleep(0.02)
+else:
+    raise TimeoutError("test barrier")
+""")
+        worker.write_text("".join(lines))
+
+        def renew(count):
+            lease = json.loads(subprocess.check_output([
+                FACTORY.with_name("factory-auditor"), "--db", self.db, "--control", self.control,
+                "--permit", self.root / "audit.json", "--once"], timeout=10))
+            self.assertEqual(lease["stats"]["attempts"], count)
+            permit = json.loads(subprocess.check_output([
+                FACTORY.with_name("factory-monitor"), "watch", "--control", self.control,
+                "--audit-permit", self.root / "audit.json", "--heartbeat", self.root / "pulse.json",
+                "--permit", self.root / "permit.json", "--once"], timeout=10))
+            self.assertEqual(permit["status"], "allow", permit)
+
+        renew(0)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.tick)
+            try:
+                for _ in range(400):
+                    if (self.root / "ready").exists():
+                        break
+                    time.sleep(0.02)
+                self.assertTrue((self.root / "ready").exists())
+                renew(1)
+            finally:
+                (self.root / "go").touch()
+            result = pending.result(timeout=15)
+        self.assertEqual(result["delivery"]["state"], "merged")
+        self.assertEqual(result["summary"]["attempts"], 1)
 
     def test_lease_race_and_approval_binds_claimed_persona(self):
         self.assertEqual(self.board()["tickets"], [])

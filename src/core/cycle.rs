@@ -76,6 +76,8 @@ struct Config {
     #[serde(default)]
     monitor: PathBuf,
     watch: Option<authority::Watch>,
+    #[serde(skip)]
+    pulse: std::cell::Cell<(u64, bool, &'static str)>,
     monitor_model: Option<Model>,
     strategy_model: Option<Model>,
     #[serde(default)]

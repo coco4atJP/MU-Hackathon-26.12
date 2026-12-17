@@ -596,6 +596,7 @@ pub(super) fn evolve(c: &mut Connection, cfg: &Config) -> Result<Value> {
             params![TARGET, SLOT, proposed, digest, now()],
         )?;
     }
+    cfg.refresh(&t)?;
     t.commit()?;
     Ok(
         json!({"target":TARGET,"slot":SLOT,"digest":digest,"status":verdict.status,
