@@ -62,6 +62,14 @@ struct PendingIssue {
 
 pub fn sync_with_model(c: &mut Connection, model: &dyn DecisionModel) -> Result<usize> {
     ensure_cursor_classifier(c)?;
+    // A partial projection can feed the cycle, but must not make the next
+    // inbox sync skip a failed classification. Also supports existing DBs.
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS inbox_partial_cursor (
+            id INTEGER PRIMARY KEY CHECK(id=1), event_count INTEGER NOT NULL,
+            policy TEXT NOT NULL, classifier TEXT NOT NULL
+        );",
+    )?;
     // Classifying can call an external worker for seconds. Read a snapshot
     // without a write transaction, classify outside SQLite, then re-check the
     // snapshot in a short write transaction before persisting the results.
@@ -94,12 +102,16 @@ pub fn sync_with_model(c: &mut Connection, model: &dyn DecisionModel) -> Result<
                 Kind::AgentTester => "agent-tester",
             };
             let decision = key.decision(model, evidence.ids.len());
-            if let Some(decision) = &decision {
-                complete &= model.classification_complete(decision);
-            }
-            let state = decision
-                .as_ref()
-                .map_or("investigate", |decision| decision.queue());
+            let state = match decision {
+                None => "investigate",
+                Some(d) if model.classification_complete(&d) => d.queue(),
+                Some(_) => {
+                    // Fail closed even if an incomplete adapter supplied a
+                    // superficially actionable classification.
+                    complete = false;
+                    "needs-triage"
+                }
+            };
             let id = issue_id(kind, &key.area, &key.code);
             active.insert(id.clone());
             pending.push(PendingIssue {
@@ -156,8 +168,17 @@ pub fn sync_with_model(c: &mut Connection, model: &dyn DecisionModel) -> Result<
             }
         }
         if complete {
+            t.execute("DELETE FROM inbox_partial_cursor", [])?;
             t.execute(
                 "INSERT OR REPLACE INTO inbox_cursor (id,event_count,policy,classifier) VALUES (1,?,?,?)",
+                params![count, policy.id(), model.classifier_id()],
+            )?;
+        } else {
+            // Never retain a complete cursor for a projection we replaced,
+            // even when the only change was switching classifiers.
+            t.execute("DELETE FROM inbox_cursor", [])?;
+            t.execute(
+                "INSERT OR REPLACE INTO inbox_partial_cursor VALUES (1,?,?,?)",
                 params![count, policy.id(), model.classifier_id()],
             )?;
         }

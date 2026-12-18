@@ -53,6 +53,8 @@ struct Probe {
     worker: PathBuf,
     #[serde(default)]
     allowed: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    browser: bool,
     #[serde(default)]
     steps: Vec<String>,
 }
@@ -98,6 +100,8 @@ struct Config {
     ranks: source::Ranks,
     #[serde(skip)]
     cache: PathBuf,
+    #[serde(skip)]
+    agents: super::delivery::AgentPool,
     triage: Option<Triage>,
     #[serde(default)]
     probes: Vec<Probe>,
@@ -182,7 +186,8 @@ impl Config {
             p.worker = base.join(&p.worker);
             ensure!(
                 (p.allowed.is_empty() && p.steps.is_empty())
-                    || ((1..=32).contains(&p.allowed.len())
+                    || (!p.browser
+                        && (1..=32).contains(&p.allowed.len())
                         && p.allowed.iter().all(|a| token(a))
                         && p.allowed.iter().collect::<BTreeSet<_>>().len() == p.allowed.len()
                         && p.valid(&p.steps)),
@@ -203,6 +208,18 @@ impl Config {
                 "invalid or duplicate route/persona"
             );
             r.delivery = base.join(&r.delivery);
+        }
+        for p in cfg.probes.iter().filter(|p| p.browser) {
+            let route = cfg
+                .routes
+                .iter()
+                .find(|r| r.area == p.area && r.code == p.code)
+                .context("missing browser delivery route")?;
+            let delivery: Value = read_json(fs::File::open(&route.delivery)?, 1024 * 1024)?;
+            ensure!(
+                delivery["browser"] == true,
+                "browser probe requires replay check"
+            );
         }
         Ok(cfg)
     }
@@ -227,7 +244,7 @@ fn stats(c: &Connection) -> Result<Value> {
         (SELECT COUNT(*) FROM cycle_attempts),
         (SELECT COUNT(*) FROM cycle_jobs WHERE state='merged'),
         (SELECT COUNT(*) FROM cycle_evidence WHERE source IN ('probe','test','review')),
-        (SELECT COUNT(*) FROM cycle_jobs WHERE state IN ('queued','running','waiting','committing'))
+        (SELECT COUNT(*) FROM cycle_jobs WHERE state IN ('queued','running','waiting','committing','retrying','suspended'))
         + (SELECT COUNT(*) FROM cycle_changes WHERE status='needs-approval')
         + (SELECT COUNT(*) FROM cycle_board b WHERE b.state IN ('open','claimed')
            AND NOT EXISTS (SELECT 1 FROM cycle_jobs j WHERE j.job=b.job)),
@@ -242,7 +259,47 @@ fn summary(c: &Connection, state: &str, point: &str, permitted: bool) -> Result<
     let tx = c.unchecked_transaction()?;
     let c = &tx;
     let mut summary = stats(c)?;
-    summary["state"] = json!(state);
+    // These are operations-facing gauges, not new fields in the watchdog
+    // contract. Only the latest job on a route requires operator attention.
+    let (retrying, suspended, exhausted, blocked_jobs) = c.query_row(
+        "SELECT COUNT(*) FILTER(WHERE state='retrying'),COUNT(*) FILTER(WHERE state='suspended'),
+         COUNT(*) FILTER(WHERE state='exhausted'),COUNT(*) FILTER(WHERE state='blocked')
+         FROM cycle_jobs WHERE rowid IN (SELECT MAX(rowid) FROM cycle_jobs GROUP BY area,code)",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, u64>(0)?,
+                r.get::<_, u64>(1)?,
+                r.get::<_, u64>(2)?,
+                r.get::<_, u64>(3)?,
+            ))
+        },
+    )?;
+    let incomplete = c.table_exists(None, "inbox_partial_cursor")?
+        && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbox_partial_cursor)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+    let triage_pending = if incomplete {
+        c.query_row(
+            "SELECT COUNT(*) FROM factory_issues WHERE state='needs-triage' AND kind='product'",
+            [],
+            |r| r.get::<_, u64>(0),
+        )?
+    } else {
+        0
+    };
+    summary["retrying"] = json!(retrying);
+    summary["suspended"] = json!(suspended);
+    summary["blocked_jobs"] = json!(blocked_jobs);
+    summary["exhausted"] = json!(exhausted);
+    summary["triage_pending"] = json!(triage_pending);
+    summary["state"] = json!(match state {
+        "idle" if suspended + blocked_jobs + exhausted > 0 => "attention",
+        "idle" if retrying > 0 || incomplete => "recovering",
+        _ => state,
+    });
     summary["at"] = json!(now());
     summary["point"] = json!(point);
     summary["permitted"] = json!(permitted);
@@ -293,7 +350,9 @@ pub fn status(path: &Path) -> Result<Value> {
         ),
         (
             "jobs",
-            "SELECT json_object('job',job,'area',area,'code',code,'state',state,'attempts',attempts,'previous',json(previous),'receipt',json(receipt)) FROM cycle_jobs ORDER BY state='waiting' DESC, rowid DESC LIMIT 64",
+            "SELECT json_object('job',job,'area',area,'code',code,'state',state,'attempts',attempts,'previous',json(previous),'receipt',json(receipt),
+             'swarm',json_extract((SELECT detail FROM cycle_attempts a WHERE a.job=j.job AND a.n=j.attempts),'$.swarm'))
+             FROM cycle_jobs j ORDER BY state IN ('waiting','retrying','suspended') DESC, rowid DESC LIMIT 64",
         ),
         (
             "evidence",
@@ -349,6 +408,7 @@ fn tick(
     let progress = tick * 10;
     cfg.heartbeat(c, progress, false, "boot")?;
     if !cfg.permitted()? {
+        cfg.agents.clear();
         let retired = runtime::retire_revoked(c, cfg)?;
         return Ok(json!({"summary":summary(c,"paused","boot",false)?,"reverted":retired}));
     }
@@ -457,6 +517,7 @@ pub fn run(
             Ok(value) if once => return Ok(Some(value)),
             Ok(value) => println!("{value}"),
             Err(error) => {
+                cfg.agents.clear();
                 summary(&c, "error", "error", false)?;
                 if once {
                     return Err(error);

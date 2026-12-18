@@ -28,7 +28,8 @@ struct Args {
     control: PathBuf,
     #[arg(long)]
     permit: PathBuf,
-    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    /// Poll every 1–120 seconds. Audit permits never last more than 121 seconds.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=120))]
     interval: u64,
     #[arg(long, requires = "decision_config")]
     decision_worker: Option<PathBuf>,
@@ -120,7 +121,7 @@ fn inspect(db: &Path, control: &Path, at: u64, limits: &Limits) -> Result<Eviden
     conn.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
     let c = conn.transaction()?;
     let pending = c.query_row(
-        "SELECT (SELECT count(*) FROM cycle_jobs WHERE state IN ('queued','running','waiting','committing'))
+        "SELECT (SELECT count(*) FROM cycle_jobs WHERE state IN ('queued','running','waiting','committing','retrying','suspended'))
               + (SELECT count(*) FROM cycle_changes WHERE status='needs-approval')
               + (SELECT count(*) FROM cycle_board b WHERE b.state IN ('open','claimed')
                  AND NOT EXISTS (SELECT 1 FROM cycle_jobs j WHERE j.job=b.job))",
@@ -177,6 +178,15 @@ fn inspect(db: &Path, control: &Path, at: u64, limits: &Limits) -> Result<Eviden
                  OR COALESCE(length(json_extract(j.receipt,'$.digest')),0)!=64
                  OR json_extract(a.detail,'$.receipt.digest') IS NOT json_extract(j.receipt,'$.digest')
                  OR json_extract(a.detail,'$.receipt.head') IS NOT json_extract(j.receipt,'$.head')
+                 OR json_extract(a.detail,'$.receipt.grade') IS NOT json_extract(j.receipt,'$.grade')
+                 OR json_extract(a.detail,'$.receipt.grade_source') IS NOT json_extract(j.receipt,'$.grade_source')
+                 OR ((json_type(j.receipt,'$.grade') IS NOT NULL OR json_type(j.receipt,'$.grade_source') IS NOT NULL) AND (
+                     COALESCE(json_extract(j.receipt,'$.grade'),'') NOT IN ('low','medium','high','critical')
+                     OR COALESCE(json_extract(j.receipt,'$.grade_source'),'') NOT IN ('offline','decision','fallback')
+                     OR (json_extract(j.receipt,'$.grade') IN ('high','critical')
+                         AND (json_extract(j.receipt,'$.reason') IS NOT 'operator-approved'
+                              OR json_extract(a.detail,'$.receipt.reason') IS NOT 'operator-approved'))
+                 ))
                  OR j.attempts NOT BETWEEN 1 AND 8
                  OR j.attempts!=(SELECT COUNT(*) FROM cycle_attempts b WHERE b.job=j.job)
              )
@@ -373,7 +383,7 @@ impl Args {
             return Ok(());
         }
         let end = now()?;
-        let deadline = lease.issued_at + 2 * self.interval + 1;
+        let deadline = lease.issued_at + (2 * self.interval + 1).min(121);
         ensure!(end >= lease.issued_at && end < deadline, "audit too slow");
         let approved = Lease {
             status: "allow".into(),

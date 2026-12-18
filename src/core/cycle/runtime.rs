@@ -435,7 +435,8 @@ pub(super) fn scan(
         .optional()?
         .unwrap_or(false);
     let mut result = None;
-    if failed && !prior {
+    if failed && (!prior || learn::delivered_since_finding(&tx, &r.area, &r.code, "runtime/scan")?)
+    {
         let event = Event {
             event_id: format!("runtime-{}", uuid::Uuid::new_v4()),
             source: "agent-tester".into(),
