@@ -328,6 +328,17 @@ fn snapshot_with_report(
     lan: bool,
     include_report: bool,
 ) -> Result<(Value, Option<board::ProcessingReport>)> {
+    snapshot_with_context(path, after, lan, include_report, None, None)
+}
+
+pub(crate) fn snapshot_with_context(
+    path: &Path,
+    after: &str,
+    lan: bool,
+    include_report: bool,
+    control: Option<&Path>,
+    agents: Option<&core::subagents::Registry>,
+) -> Result<(Value, Option<board::ProcessingReport>)> {
     let mut s = json!({"heartbeat":null,"last_dream":null,"import_errors":0,"issues":{},
         "policy":null,"feedback_total":0,"dream_findings":0,"board_total":0,
         "work_orders":{},"release_candidates":{}});
@@ -442,42 +453,84 @@ fn snapshot_with_report(
     s["issue_items"] = json!(items);
     s["next"] = json!(next);
     s["dialogue"] = core::dialogue::snapshot(&t)?;
+    s["dialogue"]["agents"] = match agents {
+        Some(registry) => registry.listing(),
+        None => core::subagents::Registry::default().listing(),
+    };
+    s["approval"] = core::approval::snapshot(&t, control)?;
     Ok((s, report))
 }
 
-fn handle_dialogue(mut request: Request, path: &Path, host: &str) {
-    let failure = |message: &str| json!({"ok": false, "error": message}).to_string();
+fn local_json_request(
+    request: &Request,
+    host: &str,
+) -> std::result::Result<(), (u16, &'static str)> {
     let origin_ok =
-        unique_header(&request, "Origin").is_some_and(|origin| origin == format!("http://{host}"));
-    let valid_length = unique_header(&request, "Content-Length")
+        unique_header(request, "Origin").is_some_and(|origin| origin == format!("http://{host}"));
+    let valid_length = unique_header(request, "Content-Length")
         .and_then(|n| n.parse::<usize>().ok())
         .is_some_and(|n| (1..=8192).contains(&n) && request.body_length() == Some(n));
-    let content_type_ok = unique_header(&request, "Content-Type").is_some_and(|value| {
+    let content_type_ok = unique_header(request, "Content-Type").is_some_and(|value| {
         value
             .split(';')
             .next()
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
     });
     if !origin_ok {
-        reply(request, 403, "application/json", failure("Forbidden"));
-        return;
+        return Err((403, "Forbidden"));
     }
     if !valid_length {
-        reply(
-            request,
-            413,
-            "application/json",
-            failure("Invalid dialogue request size"),
-        );
-        return;
+        return Err((413, "Invalid request size"));
     }
     if !content_type_ok {
-        reply(
-            request,
-            415,
-            "application/json",
-            failure("Expected application/json"),
-        );
+        return Err((415, "Expected application/json"));
+    }
+    Ok(())
+}
+
+fn reply_dialogue_result(
+    request: Request,
+    result: Result<Value>,
+    agents: Option<&core::subagents::Registry>,
+) {
+    let failure = |message: &str| json!({"ok": false, "error": message}).to_string();
+    match result {
+        Ok(mut dialogue) => {
+            if let Some(object) = dialogue.as_object_mut() {
+                object.insert(
+                    "agents".into(),
+                    agents.cloned().unwrap_or_default().listing(),
+                );
+            }
+            reply(
+                request,
+                200,
+                "application/json",
+                json!({"ok": true, "dialogue": dialogue}).to_string(),
+            );
+        }
+        Err(error) if error.downcast_ref::<rusqlite::Error>().is_some() => {
+            eprintln!("dialogue unavailable: {error:#}");
+            reply(
+                request,
+                503,
+                "application/json",
+                failure("dialogue_unavailable"),
+            );
+        }
+        Err(_) => reply(request, 422, "application/json", failure("invalid_request")),
+    }
+}
+
+fn handle_dialogue(
+    mut request: Request,
+    path: &Path,
+    host: &str,
+    agents: Option<&core::subagents::Registry>,
+) {
+    let failure = |message: &str| json!({"ok": false, "error": message}).to_string();
+    if let Err((status, message)) = local_json_request(&request, host) {
+        reply(request, status, "application/json", failure(message));
         return;
     }
     let action: core::dialogue::DialogueAction = match core::read_json(request.as_reader(), 8192) {
@@ -492,29 +545,130 @@ fn handle_dialogue(mut request: Request, path: &Path, host: &str) {
             return;
         }
     };
-    let result = core::db(path).and_then(|mut c| core::dialogue::apply(&mut c, action));
-    match result {
-        Ok(dialogue) => reply(
+    match action {
+        core::dialogue::DialogueAction::Ask { message, agent } => {
+            let registry = agents.cloned().unwrap_or_default();
+            let chosen = agent
+                .as_deref()
+                .unwrap_or_else(|| registry.default_id())
+                .to_owned();
+            if chosen == "factory" {
+                let local = core::dialogue::DialogueAction::Ask {
+                    message,
+                    agent: None,
+                };
+                reply_dialogue_result(
+                    request,
+                    core::db(path).and_then(|mut c| core::dialogue::apply(&mut c, local)),
+                    agents,
+                );
+                return;
+            }
+            if !registry.contains(&chosen) {
+                reply(
+                    request,
+                    422,
+                    "application/json",
+                    failure("unknown_subagent"),
+                );
+                return;
+            }
+            let request_value =
+                match core::db(path).and_then(|c| core::dialogue::agent_request(&c, &message)) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        reply_dialogue_result(request, Err(error), Some(&registry));
+                        return;
+                    }
+                };
+            let answer = match registry.run(&chosen, &request_value) {
+                Ok(answer) => answer,
+                Err(error) => {
+                    eprintln!("sub-agent unavailable: {error:#}");
+                    reply(
+                        request,
+                        502,
+                        "application/json",
+                        failure("subagent_unavailable"),
+                    );
+                    return;
+                }
+            };
+            reply_dialogue_result(
+                request,
+                core::db(path).and_then(|mut c| {
+                    core::dialogue::record_exchange(&mut c, &message, &answer, &chosen)
+                }),
+                Some(&registry),
+            );
+        }
+        action => {
+            reply_dialogue_result(
+                request,
+                core::db(path).and_then(|mut c| core::dialogue::apply(&mut c, action)),
+                agents,
+            );
+        }
+    }
+}
+
+fn handle_approval(mut request: Request, path: &Path, host: &str, control: Option<&Path>) {
+    let failure = |message: &str| json!({"ok": false, "error": message}).to_string();
+    if let Err((status, message)) = local_json_request(&request, host) {
+        reply(request, status, "application/json", failure(message));
+        return;
+    }
+    let action: core::approval::ApprovalAction = match core::read_json(request.as_reader(), 8192) {
+        Ok(action) => action,
+        Err(_) => {
+            reply(
+                request,
+                400,
+                "application/json",
+                failure("Invalid approval request"),
+            );
+            return;
+        }
+    };
+    let core::approval::ApprovalAction::Approve { digest } = action;
+    if !core::approval::valid_digest(&digest) {
+        reply(request, 422, "application/json", failure("invalid_digest"));
+        return;
+    }
+    let Some(control) = control else {
+        reply(
+            request,
+            409,
+            "application/json",
+            failure("approval_disabled"),
+        );
+        return;
+    };
+    match core::approval::approve(path, control, &digest) {
+        Ok(approval) => reply(
             request,
             200,
             "application/json",
-            json!({"ok": true, "dialogue": dialogue}).to_string(),
+            json!({"ok": true, "approval": approval}).to_string(),
         ),
         Err(error) if error.downcast_ref::<rusqlite::Error>().is_some() => {
-            eprintln!("dialogue unavailable: {error:#}");
+            eprintln!("approval unavailable: {error:#}");
             reply(
                 request,
                 503,
                 "application/json",
-                failure("Dialogue is temporarily unavailable"),
+                failure("approval_unavailable"),
             );
         }
-        Err(_) => reply(
-            request,
-            422,
-            "application/json",
-            failure("入力内容を確認してください"),
-        ),
+        Err(error) => {
+            eprintln!("approval rejected: {error:#}");
+            reply(
+                request,
+                409,
+                "application/json",
+                failure("approval_rejected"),
+            );
+        }
     }
 }
 mod dashboard;

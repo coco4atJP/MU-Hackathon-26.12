@@ -295,9 +295,11 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
 }
 
 #[test]
-fn dialogue_is_local_grounded_and_keeps_authority_separate() {
+fn dialogue_is_local_grounded_and_approval_uses_an_explicit_control_boundary() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("dialogue.sqlite3");
+    let control = dir.path().join("control");
+    std::fs::create_dir(&control).unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_factory"))
         .args(["--db", db.to_str().unwrap(), "report"])
         .stdout(Stdio::null())
@@ -306,6 +308,7 @@ fn dialogue_is_local_grounded_and_keeps_authority_separate() {
         .unwrap();
     assert!(status.success());
     let digest = "a".repeat(64);
+    let applied = "b".repeat(64);
     let evidence = "2434baa1923f3b6934246d05d50dab629d4400ebddfd6a14f621ff93b62cf6229";
     let c = Connection::open(&db).unwrap();
     c.execute_batch(
@@ -317,32 +320,74 @@ fn dialogue_is_local_grounded_and_keeps_authority_separate() {
         );",
     )
     .unwrap();
-    c.execute(
-        "INSERT INTO cycle_changes VALUES (?1,1,'swarm','editor/draft-lost','frontend',
-           'storage',?2,'{\"attempts\":1,\"fixed\":1,\"regressions\":0}',
-           'needs-approval','operator-review')",
-        rusqlite::params![digest, evidence],
-    )
-    .unwrap();
+    for (id, status) in [(&digest, "needs-approval"), (&applied, "allow")] {
+        c.execute(
+            "INSERT INTO cycle_changes VALUES (?1,1,'swarm','editor/draft-lost','frontend',
+               'storage',?2,'{\"attempts\":1,\"fixed\":1,\"regressions\":0}',?3,'operator-review')",
+            rusqlite::params![id, evidence, status],
+        )
+        .unwrap();
+    }
 
-    let dash = Service::start(&db, &["dashboard"], true);
+    let read_only = Service::start(&db, &["dashboard"], true);
+    let read_only_state = eventually(|| {
+        let (code, raw) = request(read_only.1, "GET", "/api/status", None, "")?;
+        (code == 200)
+            .then(|| serde_json::from_str::<Value>(&raw).ok())
+            .flatten()
+            .filter(|s| s["approval"]["items"][0]["id"] == digest)
+    });
+    assert_eq!(read_only_state["approval"]["enabled"], false);
+    assert_eq!(
+        read_only_state["approval"]["items"][0]["approval_present"],
+        false
+    );
+    assert!(read_only_state["dialogue"].get("agenda").is_none());
+    assert!(read_only_state["dialogue"].get("alignments").is_none());
+    let read_only_base = format!("http://127.0.0.1:{}", read_only.1);
+    let approve = json!({"action":"approve","digest":digest}).to_string();
+    assert_eq!(
+        request(
+            read_only.1,
+            "POST",
+            "/api/approval",
+            Some(&read_only_base),
+            &approve
+        )
+        .unwrap()
+        .0,
+        409
+    );
+    assert!(!control.join("approval").exists());
+
+    let dash = Service::start(
+        &db,
+        &["dashboard", "--control", control.to_str().unwrap()],
+        true,
+    );
     let base = format!("http://127.0.0.1:{}", dash.1);
     let state = eventually(|| {
         let (code, raw) = request(dash.1, "GET", "/api/status", None, "")?;
         (code == 200)
             .then(|| serde_json::from_str::<Value>(&raw).ok())
             .flatten()
-            .filter(|s| s["dialogue"]["agenda"][0]["id"] == digest)
+            .filter(|s| {
+                s["approval"]["enabled"] == true && s["approval"]["items"][0]["id"] == digest
+            })
     });
     assert_eq!(state["dialogue"]["pending_count"], 1);
     assert_eq!(state["dialogue"]["goal"]["origin"], "default");
-    assert_eq!(state["dialogue"]["agenda"][0]["category"], "pending");
+    assert_eq!(state["approval"]["items"][0]["category"], "pending");
+    assert_eq!(state["dialogue"]["agents"]["default"], "factory");
+    assert_eq!(state["dialogue"]["agents"]["items"][0]["id"], "factory");
     let html = request(dash.1, "GET", "/", None, "").unwrap().1;
-    assert!(html.contains("Factoryと対話"));
-    assert!(html.contains("HUMAN MANDATE"));
+    assert!(html.contains("id=\"approval-dialog\""));
+    assert!(html.contains("id=\"dialogue-agent\""));
+    assert!(html.contains("確認待ちの変更"));
     assert!(html.contains("長期目標を書き換える"));
-    assert!(html.contains("ローカル / 対話と観測"));
+    assert!(html.contains("HUMAN MANDATE"));
     assert!(!html.contains("open-approval-btn"));
+    assert!(!html.contains("class=\"decision-card\""));
 
     let ask = json!({"action":"ask","message":"なぜ、この判断？"}).to_string();
     assert_eq!(
@@ -367,12 +412,14 @@ fn dialogue_is_local_grounded_and_keeps_authority_separate() {
     assert_eq!(code, 200);
     let reply: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(reply["ok"], true);
+    assert_eq!(reply["dialogue"]["agents"]["default"], "factory");
     let messages = reply["dialogue"]["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["agent"], "factory");
     let answer = messages[1]["body"].as_str().unwrap();
     assert!(answer.contains("固定評価で改善 1 件"));
     assert!(answer.contains("人の確認待ち"));
-    assert!(answer.contains("既存の制御ディレクトリ"));
+    assert!(answer.contains("「承認」タブ"));
 
     let save = json!({
         "action":"save_goal",
@@ -390,37 +437,94 @@ fn dialogue_is_local_grounded_and_keeps_authority_separate() {
         "使う人が作業を失わない"
     );
 
-    let align = json!({"action":"align","subject":digest,"choice":"hold"}).to_string();
-    let (code, raw) = request(dash.1, "POST", "/api/dialogue", Some(&base), &align).unwrap();
-    assert_eq!(code, 200);
-    let aligned: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(aligned["dialogue"]["alignments"][0]["choice"], "hold");
-    let after = request(dash.1, "GET", "/api/status", None, "").unwrap().1;
-    let after: Value = serde_json::from_str(&after).unwrap();
-    assert_eq!(after["dialogue"]["goal"]["origin"], "human");
-    assert_eq!(after["dialogue"]["messages"].as_array().unwrap().len(), 2);
-    assert_eq!(after["dialogue"]["alignments"][0]["choice"], "hold");
-
-    let wrong_choice = json!({"action":"align","subject":digest,"choice":"veto"}).to_string();
+    // Approval is a separate, explicit same-origin action. It writes only
+    // the one marker understood by the configured cycle, never a Git or
+    // monitor permission of its own.
     assert_eq!(
-        request(dash.1, "POST", "/api/dialogue", Some(&base), &wrong_choice)
+        request(dash.1, "POST", "/api/approval", None, &approve)
             .unwrap()
             .0,
-        422
+        403
     );
-    let unknown_subject =
-        json!({"action":"align","subject":"not-a-digest","choice":"agree"}).to_string();
     assert_eq!(
         request(
             dash.1,
             "POST",
-            "/api/dialogue",
-            Some(&base),
-            &unknown_subject
+            "/api/approval",
+            Some("https://outside.invalid"),
+            &approve
         )
         .unwrap()
         .0,
+        403
+    );
+    let invalid = json!({"action":"approve","digest":"not-a-digest"}).to_string();
+    assert_eq!(
+        request(dash.1, "POST", "/api/approval", Some(&base), &invalid)
+            .unwrap()
+            .0,
         422
+    );
+    let not_pending = json!({"action":"approve","digest":applied}).to_string();
+    assert_eq!(
+        request(dash.1, "POST", "/api/approval", Some(&base), &not_pending)
+            .unwrap()
+            .0,
+        409
+    );
+    assert!(!control.join("approval").exists());
+    let host = format!("127.0.0.1:{}", dash.1);
+    assert_eq!(
+        send_request(
+            dash.1,
+            "POST",
+            "/api/approval",
+            &host,
+            &[("Content-Type", "text/plain")],
+            Some(&base),
+            &approve
+        )
+        .unwrap()
+        .0,
+        415
+    );
+    let (code, raw) = request(dash.1, "POST", "/api/approval", Some(&base), &approve).unwrap();
+    assert_eq!(code, 200);
+    let approved: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(approved["ok"], true);
+    assert_eq!(approved["approval"]["items"][0]["approval_present"], true);
+    assert_eq!(
+        std::fs::read_to_string(control.join("approval")).unwrap(),
+        format!("{digest}\n")
+    );
+    let row: String = c
+        .query_row(
+            "SELECT status FROM cycle_changes WHERE digest=?1",
+            [&digest],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(row, "needs-approval");
+    let recorded: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM dashboard_approvals WHERE digest=?1",
+            [&digest],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded, 1);
+    let after = request(dash.1, "GET", "/api/status", None, "").unwrap().1;
+    let after: Value = serde_json::from_str(&after).unwrap();
+    assert_eq!(after["approval"]["items"][0]["approval_present"], true);
+    assert_eq!(after["dialogue"]["goal"]["origin"], "human");
+    assert_eq!(after["dialogue"]["messages"].as_array().unwrap().len(), 2);
+
+    let old_action = json!({"action":"align","subject":digest,"choice":"agree"}).to_string();
+    assert_eq!(
+        request(dash.1, "POST", "/api/dialogue", Some(&base), &old_action)
+            .unwrap()
+            .0,
+        400
     );
     let empty_goal =
         json!({"action":"save_goal","long_term_goal":"","why":"x","guardrails":"y"}).to_string();
@@ -443,7 +547,6 @@ fn dialogue_is_local_grounded_and_keeps_authority_separate() {
             .0,
         413
     );
-    let host = format!("127.0.0.1:{}", dash.1);
     assert_eq!(
         send_request(
             dash.1,
@@ -509,6 +612,7 @@ fn assert_proxy_dashboard(db: &Path, oidc: bool) {
         "processing_report",
         "cycle",
         "dialogue",
+        "approval",
     ] {
         assert!(status.get(name).is_none());
     }
@@ -525,6 +629,7 @@ fn assert_proxy_dashboard(db: &Path, oidc: bool) {
         "/api/approve/policy",
         "/api/approve/release",
         "/api/dialogue",
+        "/api/approval",
     ] {
         assert_eq!(
             send_request(proxy.1, "POST", path, host, &authorized, None, "{}")

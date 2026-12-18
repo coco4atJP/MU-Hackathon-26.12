@@ -33,16 +33,10 @@ CREATE TABLE IF NOT EXISTS dialogue_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     role TEXT NOT NULL CHECK(role IN ('human','factory')),
     body TEXT NOT NULL,
-    at TEXT NOT NULL
+    at TEXT NOT NULL,
+    agent TEXT
 );
 CREATE INDEX IF NOT EXISTS dialogue_messages_order ON dialogue_messages(id);
-CREATE TABLE IF NOT EXISTS dialogue_alignments (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    subject TEXT NOT NULL,
-    choice TEXT NOT NULL CHECK(choice IN ('agree','hold','review')),
-    at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS dialogue_alignments_subject ON dialogue_alignments(subject,id);
 ";
 
 #[derive(Deserialize)]
@@ -50,15 +44,13 @@ CREATE INDEX IF NOT EXISTS dialogue_alignments_subject ON dialogue_alignments(su
 pub enum DialogueAction {
     Ask {
         message: String,
+        #[serde(default)]
+        agent: Option<String>,
     },
     SaveGoal {
         long_term_goal: String,
         why: String,
         guardrails: String,
-    },
-    Align {
-        subject: String,
-        choice: String,
     },
 }
 
@@ -138,6 +130,20 @@ struct Live {
 
 pub fn ensure(c: &Connection) -> Result<()> {
     c.execute_batch(TABLES)?;
+    let mut has_agent = false;
+    {
+        let mut stmt = c.prepare("PRAGMA table_info(dialogue_messages)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if row.get::<_, String>(1)? == "agent" {
+                has_agent = true;
+                break;
+            }
+        }
+    }
+    if !has_agent {
+        c.execute("ALTER TABLE dialogue_messages ADD COLUMN agent TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -328,18 +334,8 @@ fn load_briefs(c: &Connection) -> Result<(Vec<Brief>, usize)> {
     .all(|name| columns.iter().any(|column| column == name));
     if !complete {
         // Older or partial databases may predate the columns needed for a
-        // readable decision brief. They still contribute the pending count.
-        let pending_count = if columns.iter().any(|name| name == "status") {
-            c.query_row(
-                "SELECT COUNT(*) FROM cycle_changes WHERE status='needs-approval'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?
-            .max(0) as usize
-        } else {
-            0
-        };
-        return Ok((Vec::new(), pending_count));
+        // readable decision brief. Do not advertise unreadable approvals.
+        return Ok((Vec::new(), 0));
     }
     let pending_count: i64 = c.query_row(
         "SELECT COUNT(*) FROM cycle_changes WHERE status='needs-approval'",
@@ -351,7 +347,7 @@ fn load_briefs(c: &Connection) -> Result<(Vec<Brief>, usize)> {
          FROM cycle_changes
          ORDER BY CASE status WHEN 'needs-approval' THEN 0 WHEN 'allow' THEN 1 ELSE 2 END,
                   at DESC, rowid DESC
-         LIMIT 4",
+         LIMIT 64",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -408,56 +404,52 @@ fn load_briefs(c: &Connection) -> Result<(Vec<Brief>, usize)> {
     Ok((briefs, pending_count.max(0) as usize))
 }
 
+pub(crate) fn pending_approval_items(c: &Connection) -> Result<Vec<Value>> {
+    let (briefs, _) = load_briefs(c)?;
+    Ok(briefs
+        .into_iter()
+        .filter(|brief| brief.category == "pending")
+        .map(|brief| brief.to_json())
+        .collect())
+}
+
 fn load_messages(c: &Connection) -> Result<Vec<Value>> {
     if !c.table_exists(None, "dialogue_messages")? {
         return Ok(Vec::new());
     }
-    let mut stmt =
-        c.prepare("SELECT role,body,at FROM dialogue_messages ORDER BY id DESC LIMIT ?1")?;
+    let mut has_agent = false;
+    {
+        let mut columns = c.prepare("PRAGMA table_info(dialogue_messages)")?;
+        let rows = columns.query_map([], |r| r.get::<_, String>(1))?;
+        for name in rows {
+            if name? == "agent" {
+                has_agent = true;
+                break;
+            }
+        }
+    }
+    let mut stmt = c.prepare(if has_agent {
+        "SELECT role,body,at,agent FROM dialogue_messages ORDER BY id DESC LIMIT ?1"
+    } else {
+        "SELECT role,body,at,NULL FROM dialogue_messages ORDER BY id DESC LIMIT ?1"
+    })?;
     let rows = stmt.query_map([SNAPSHOT_MESSAGES], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
         ))
     })?;
     let mut messages = Vec::new();
     for row in rows {
-        let (role, body, at) = row?;
+        let (role, body, at, agent) = row?;
         if role == "human" || role == "factory" {
-            messages.push(json!({"role": role, "body": body, "at": at}));
+            messages.push(json!({"role": role, "body": body, "at": at, "agent": agent}));
         }
     }
     messages.reverse();
     Ok(messages)
-}
-
-fn load_alignments(c: &Connection) -> Result<Vec<Value>> {
-    if !c.table_exists(None, "dialogue_alignments")? {
-        return Ok(Vec::new());
-    }
-    let mut stmt = c.prepare(
-        "SELECT a.subject,a.choice,a.at
-         FROM dialogue_alignments a
-         JOIN (SELECT subject,MAX(id) AS id FROM dialogue_alignments GROUP BY subject) latest
-           ON a.id=latest.id
-         ORDER BY a.id DESC LIMIT 64",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
-    let mut alignments = Vec::new();
-    for row in rows {
-        let (subject, choice, at) = row?;
-        if matches!(choice.as_str(), "agree" | "hold" | "review") {
-            alignments.push(json!({"subject": subject, "choice": choice, "at": at}));
-        }
-    }
-    Ok(alignments)
 }
 
 fn load_live(c: &Connection) -> Result<Live> {
@@ -577,14 +569,11 @@ fn state_label(value: &str) -> Option<&'static str> {
 
 pub fn snapshot(c: &Connection) -> Result<Value> {
     let goal = load_goal(c)?;
-    let (briefs, pending_count) = load_briefs(c)?;
+    let (_, pending_count) = load_briefs(c)?;
     let messages = load_messages(c)?;
-    let alignments = load_alignments(c)?;
     Ok(json!({
         "goal": goal.to_json(),
         "messages": messages,
-        "alignments": alignments,
-        "agenda": briefs.iter().map(Brief::to_json).collect::<Vec<_>>(),
         "pending_count": pending_count,
     }))
 }
@@ -596,7 +585,6 @@ enum Intent {
     Pending,
     Evidence,
     Guardrails,
-    Stance,
     Status,
     Unknown,
 }
@@ -605,16 +593,6 @@ fn detect_intent(question: &str) -> Intent {
     let q = question.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| q.contains(word));
     if has(&[
-        "合意",
-        "納得",
-        "保留",
-        "見直したい",
-        "見直して",
-        "やらないで",
-        "やめたい",
-    ]) {
-        Intent::Stance
-    } else if has(&[
         "やらないこと",
         "しないこと",
         "守る境界",
@@ -647,6 +625,7 @@ fn detect_intent(question: &str) -> Intent {
         "判断待",
         "pending",
         "approve",
+        "承認",
     ]) {
         Intent::Pending
     } else if has(&["なぜ", "どうして", "理由", "why"]) {
@@ -752,7 +731,7 @@ fn explain(
             ));
             if focus.category == "pending" {
                 answer.push_str(
-                    "\n\nこの変更は人の確認待ちです。承認は既存の制御ディレクトリで行い、この画面の「合意」は判断メモとして残ります。",
+                    "\n\nこの変更は人の確認待ちです。右レールの「承認」タブで内容を確認し、承認を渡せます。",
                 );
             } else {
                 answer.push_str(
@@ -786,7 +765,7 @@ fn explain(
                     ));
                 }
                 lines.push(
-                    "承認は既存の制御ディレクトリで行います。ここでの合意は、その判断への受け止めを残すものです。"
+                    "承認は右レールの「承認」タブで行えます。会話は承認そのものではありません。"
                         .into(),
                 );
                 lines.join("\n")
@@ -808,22 +787,13 @@ fn explain(
             answer
         }
         Intent::Guardrails => format!(
-            "守る境界は「{}」です。\n\nこの対話口ができるのは、長期目標・理由・境界の更新と、判断への受け止めの記録だけです。承認・マージ・リリース・自動採用の権限は持ちません。",
+            "守る境界は「{}」です。\n\nこのFactoryエージェントができるのは、長期目標・理由・境界の更新と、選んだサブエージェントへの委任だけです。承認は右の「承認」タブで行い、マージ・リリース・自動採用の権限は持ちません。",
             goal.guardrails
         ),
-        Intent::Stance => {
-            let Some(focus) = focus else {
-                return "いまは受け止めを記録する対象の判断がありません。".into();
-            };
-            format!(
-                "対象の判断: {}。\n受け止めは、判断カードの「合意」「保留」「見直したい」から記録できます。\n\nこの記録は、承認・停止・マージを実行する権限ではありません。既存の制御ファイルも変更しません。",
-                focus.title
-            )
-        }
         Intent::Status => status_lines(live, pending_count, focus).join("\n"),
         Intent::Unknown => {
             let mut answer = String::from(
-                "この対話口は、工場に記録された事実だけを根拠に答えます。外部モデルには接続していないので、記録にない理由は推測で補いません。\n\n「長期目標は？」「なぜ、この判断？」「何を確認待ち？」「根拠はどこ？」「守る境界は？」に答えられます。",
+                "いまは Factory（ローカル）が応答しています。工場に記録された事実だけを根拠にし、記録にない理由は推測で補いません。\n\n「長期目標は？」「なぜ、この判断？」「何を確認待ち？」「根拠はどこ？」「守る境界は？」に答えられます。サブエージェントを設定している場合は、入力欄の「委任先」から切り替えられます。",
             );
             if let Some(focus) = focus {
                 answer.push_str(&format!(
@@ -836,18 +806,72 @@ fn explain(
     }
 }
 
-fn insert_message(c: &Connection, role: &str, body: &str) -> Result<()> {
+fn insert_message(c: &Connection, role: &str, body: &str, agent: Option<&str>) -> Result<()> {
     c.execute(
-        "INSERT INTO dialogue_messages(role,body,at) VALUES(?1,?2,?3)",
-        params![role, body, now()],
+        "INSERT INTO dialogue_messages(role,body,at,agent) VALUES(?1,?2,?3,?4)",
+        params![role, body, now(), agent],
     )?;
     Ok(())
+}
+
+fn valid_agent_id(agent: &str) -> bool {
+    (1..=32).contains(&agent.len())
+        && agent
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// Build the bounded request handed to an operator-configured sub-agent.
+///
+/// Only conversation text, the human-authored goal and the pending count are
+/// included. Approval digests, file paths and control data are not.
+pub fn agent_request(c: &Connection, message: &str) -> Result<Value> {
+    let message = clean_text(message, MESSAGE_LIMIT)?;
+    let goal = load_goal(c)?;
+    let (_, pending_count) = load_briefs(c)?;
+    let history = load_messages(c)?;
+    let mut conversation = Vec::new();
+    for item in history.iter().rev().take(20).rev() {
+        let (Some(role), Some(body)) = (item["role"].as_str(), item["body"].as_str()) else {
+            continue;
+        };
+        conversation.push(json!({
+            "role": if role == "human" { "user" } else { "assistant" },
+            "content": body,
+        }));
+    }
+    conversation.push(json!({"role": "user", "content": message}));
+    Ok(json!({
+        "protocol": "factory-subagent-v1",
+        "messages": conversation,
+        "context": {"goal": goal.to_json(), "pending_count": pending_count},
+    }))
+}
+
+pub fn record_exchange(
+    c: &mut Connection,
+    message: &str,
+    reply: &str,
+    agent: &str,
+) -> Result<Value> {
+    ensure!(valid_agent_id(agent), "invalid sub-agent id");
+    let message = clean_text(message, MESSAGE_LIMIT)?;
+    let reply = clean_text(reply, 4000)?;
+    let tx = c.transaction()?;
+    insert_message(&tx, "human", &message, None)?;
+    insert_message(&tx, "factory", &reply, Some(agent))?;
+    tx.commit()?;
+    snapshot(c).context("read dialogue snapshot")
 }
 
 pub fn apply(c: &mut Connection, action: DialogueAction) -> Result<Value> {
     ensure(c)?;
     match action {
-        DialogueAction::Ask { message } => {
+        DialogueAction::Ask { message, agent } => {
+            ensure!(
+                agent.as_deref().is_none_or(|id| id == "factory"),
+                "external sub-agent requires the dashboard dispatcher"
+            );
             let message = clean_text(&message, MESSAGE_LIMIT)?;
             let goal = load_goal(c)?;
             let (briefs, pending_count) = load_briefs(c)?;
@@ -855,8 +879,8 @@ pub fn apply(c: &mut Connection, action: DialogueAction) -> Result<Value> {
             let intent = detect_intent(&message);
             let reply = explain(&goal, &briefs, pending_count, intent, &live);
             let tx = c.transaction()?;
-            insert_message(&tx, "human", &message)?;
-            insert_message(&tx, "factory", &reply)?;
+            insert_message(&tx, "human", &message, None)?;
+            insert_message(&tx, "factory", &reply, Some("factory"))?;
             tx.commit()?;
         }
         DialogueAction::SaveGoal {
@@ -876,33 +900,6 @@ pub fn apply(c: &mut Connection, action: DialogueAction) -> Result<Value> {
                    guardrails=excluded.guardrails,
                    updated_at=excluded.updated_at",
                 params![long_term_goal, why, guardrails, now()],
-            )?;
-        }
-        DialogueAction::Align { subject, choice } => {
-            ensure!(
-                subject.len() == 64 && subject.bytes().all(|b| b.is_ascii_hexdigit()),
-                "invalid subject"
-            );
-            ensure!(
-                matches!(choice.as_str(), "agree" | "hold" | "review"),
-                "invalid choice"
-            );
-            ensure!(
-                c.table_exists(None, "cycle_changes")?,
-                "unknown decision subject"
-            );
-            let exists = c
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM cycle_changes WHERE digest=?1)",
-                    [&subject],
-                    |r| r.get::<_, bool>(0),
-                )
-                .optional()?
-                .unwrap_or(false);
-            ensure!(exists, "unknown decision subject");
-            c.execute(
-                "INSERT INTO dialogue_alignments(subject,choice,at) VALUES(?1,?2,?3)",
-                params![subject, choice, now()],
             )?;
         }
     }
@@ -964,57 +961,18 @@ mod tests {
             &mut c,
             DialogueAction::Ask {
                 message: "なぜ、この判断？".into(),
+                agent: None,
             },
         )
         .unwrap();
-        assert_eq!(state["agenda"][0]["category"], "pending");
         assert_eq!(state["pending_count"], 1);
         assert_eq!(state["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(state["messages"][1]["agent"], "factory");
         let answer = state["messages"][1]["body"].as_str().unwrap();
         assert!(answer.contains("担当順"));
         assert!(answer.contains("固定評価で改善 1 件"));
         assert!(answer.contains("人の確認待ち"));
-        assert!(answer.contains("承認は既存の制御ディレクトリ"));
-    }
-
-    #[test]
-    fn alignment_is_append_only_and_latest_stance_wins() {
-        let mut c = test_db();
-        let digest = "b".repeat(64);
-        insert_change(&c, &digest, "swarm", "needs-approval", "storage");
-        let first = apply(
-            &mut c,
-            DialogueAction::Align {
-                subject: digest.clone(),
-                choice: "hold".into(),
-            },
-        )
-        .unwrap();
-        assert_eq!(first["alignments"][0]["choice"], "hold");
-        let second = apply(
-            &mut c,
-            DialogueAction::Align {
-                subject: digest.clone(),
-                choice: "agree".into(),
-            },
-        )
-        .unwrap();
-        assert_eq!(second["alignments"].as_array().unwrap().len(), 1);
-        assert_eq!(second["alignments"][0]["choice"], "agree");
-        let history: i64 = c
-            .query_row("SELECT COUNT(*) FROM dialogue_alignments", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(history, 2);
-        assert!(
-            apply(
-                &mut c,
-                DialogueAction::Align {
-                    subject: "not-a-digest".into(),
-                    choice: "agree".into(),
-                }
-            )
-            .is_err()
-        );
+        assert!(answer.contains("「承認」タブ"));
     }
 
     #[test]
@@ -1024,12 +982,13 @@ mod tests {
             &mut c,
             DialogueAction::Ask {
                 message: "今日の気分は？".into(),
+                agent: None,
             },
         )
         .unwrap();
         let answer = state["messages"][1]["body"].as_str().unwrap();
         assert!(answer.contains("記録にない理由は推測で補いません"));
-        assert!(answer.contains("外部モデルには接続していない"));
+        assert!(answer.contains("委任先"));
     }
 
     #[test]
@@ -1078,8 +1037,7 @@ mod tests {
             let c = core::db(&path).unwrap();
             c.execute_batch(
                 "DROP TABLE dialogue_profile;
-                 DROP TABLE dialogue_messages;
-                 DROP TABLE dialogue_alignments;",
+                 DROP TABLE dialogue_messages;",
             )
             .unwrap();
             assert!(snapshot(&c).unwrap()["goal"]["origin"] == "default");
@@ -1087,7 +1045,6 @@ mod tests {
         let c = core::db(&path).unwrap();
         assert!(c.table_exists(None, "dialogue_profile").unwrap());
         assert!(c.table_exists(None, "dialogue_messages").unwrap());
-        assert!(c.table_exists(None, "dialogue_alignments").unwrap());
         let version: i64 = c
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
@@ -1122,6 +1079,7 @@ mod tests {
             &mut c,
             DialogueAction::Ask {
                 message: "いまの調子は？".into(),
+                agent: None,
             },
         )
         .unwrap();
@@ -1137,34 +1095,72 @@ mod tests {
         let reverted = "d".repeat(64);
         insert_change(&c, &superseded, "swarm", "superseded", "storage");
         insert_change(&c, &reverted, "feedback", "reverted", "shadow");
-        let state = snapshot(&c).unwrap();
-        let agenda = state["agenda"].as_array().unwrap();
-        let by_id = |needle: &str| {
-            agenda
-                .iter()
-                .find(|item| item["id"] == needle)
-                .unwrap()
-                .clone()
-        };
-        assert_eq!(by_id(&superseded)["category"], "superseded");
-        assert_eq!(by_id(&superseded)["status_label"], "差し替え済み");
-        assert_eq!(by_id(&reverted)["category"], "reverted");
-        assert_eq!(by_id(&reverted)["status_label"], "撤回済み");
+        let (briefs, pending) = load_briefs(&c).unwrap();
+        assert_eq!(pending, 0);
+        let by_id = |needle: &str| briefs.iter().find(|item| item.id == needle).unwrap();
+        assert_eq!(by_id(&superseded).category, "superseded");
+        assert_eq!(by_id(&superseded).status_label, "差し替え済み");
+        assert_eq!(by_id(&reverted).category, "reverted");
+        assert_eq!(by_id(&reverted).status_label, "撤回済み");
     }
 
     #[test]
-    fn align_without_cycle_table_is_a_validation_error() {
+    fn subagent_request_keeps_history_goal_and_no_approval_digest() {
         let mut c = test_db();
-        c.execute_batch("DROP TABLE cycle_changes").unwrap();
+        let digest = "e".repeat(64);
+        insert_change(&c, &digest, "swarm", "needs-approval", "storage");
+        apply(
+            &mut c,
+            DialogueAction::Ask {
+                message: "長期目標は？".into(),
+                agent: None,
+            },
+        )
+        .unwrap();
+        let request = agent_request(&c, "この調査を手伝って").unwrap();
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[2]["content"], "この調査を手伝って");
+        assert_eq!(request["context"]["pending_count"], 1);
+        assert_eq!(request["context"]["goal"]["origin"], "default");
+        assert!(!request.to_string().contains(&digest));
+    }
+
+    #[test]
+    fn external_dispatches_are_attributed_and_never_use_the_local_path() {
+        let mut c = test_db();
         let error = apply(
             &mut c,
-            DialogueAction::Align {
-                subject: "a".repeat(64),
-                choice: "agree".into(),
+            DialogueAction::Ask {
+                message: "調べて".into(),
+                agent: Some("grokbot".into()),
             },
         )
         .unwrap_err();
-        assert!(!error.downcast_ref::<rusqlite::Error>().is_some());
-        assert!(error.to_string().contains("unknown decision subject"));
+        assert!(error.to_string().contains("external sub-agent"));
+        let state = record_exchange(&mut c, "調べて", "調査結果です", "grokbot").unwrap();
+        assert_eq!(state["messages"][0]["agent"], Value::Null);
+        assert_eq!(state["messages"][1]["agent"], "grokbot");
+        assert_eq!(state["messages"][1]["body"], "調査結果です");
+    }
+
+    #[test]
+    fn old_message_table_gains_agent_attribution_without_losing_history() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE dialogue_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                role TEXT NOT NULL, body TEXT NOT NULL, at TEXT NOT NULL
+            );
+            INSERT INTO dialogue_messages(role,body,at) VALUES('human','前の会話','2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        ensure(&c).unwrap();
+        let messages = load_messages(&c).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["body"], "前の会話");
+        assert!(messages[0]["agent"].is_null());
     }
 }

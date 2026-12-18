@@ -567,7 +567,7 @@ fn render_kinetic_flow_svg(out: &mut String, s: &Value, replay: &Value, lan: boo
     <circle cx="594" cy="540" r="14" fill="#ff4d1a" stroke="#111316" stroke-width="2.4"/>
     <line x1="585" y1="531" x2="603" y2="549" stroke="#ffffff" stroke-width="2.6"/>
     <line x1="603" y1="531" x2="585" y2="549" stroke="#ffffff" stroke-width="2.6"/>
-    <text x="616" y="544" fill="#fde68a" font-size="11.5" font-weight="800">変更はCLIで管理</text>
+    <text x="616" y="544" fill="#fde68a" font-size="11.5" font-weight="800">変更は人の承認へ</text>
   </g>
 
   <!-- ==================== YELLOW/BLACK HAZARD BULKHEAD (PAINTED ON TOP) ==================== -->
@@ -800,9 +800,11 @@ fn render_dialogue_drawer(out: &mut String, s: &Value) {
                     "updated_at": null
                 },
                 "messages": [],
-                "alignments": [],
-                "agenda": [],
-                "pending_count": 0
+                "pending_count": 0,
+                "agents": {
+                    "default": "factory",
+                    "items": [{"id": "factory", "label": "Factory（ローカル）", "kind": "local"}]
+                }
             })
         });
     let goal = &dialogue["goal"];
@@ -812,54 +814,58 @@ fn render_dialogue_drawer(out: &mut String, s: &Value) {
         r#"<dialog id="dialogue-drawer" class="dialogue-drawer" aria-labelledby="dialogue-title" aria-describedby="dialogue-lead" data-initial="{}">
   <header class="dialogue-head">
     <div class="dialogue-title-wrap">
-      <span class="dialogue-kicker"><span class="dialogue-live" aria-hidden="true"></span>FACTORY DIALOGUE <span class="dialogue-local-tag">LOCAL</span></span>
-      <h2 id="dialogue-title">人と群れのすり合わせ</h2>
-      <p id="dialogue-lead">判断の理由と長期目標を確かめ、受け止めを残す。</p>
+      <span class="dialogue-kicker"><span class="dialogue-live" aria-hidden="true"></span>FACTORY AGENT <span class="dialogue-local-tag">LOCAL</span></span>
+      <h2 id="dialogue-title">Factoryエージェント</h2>
+      <p id="dialogue-lead">調査や判断の相談を、そのままエージェントに渡す。</p>
     </div>
     <button type="button" class="dialogue-close" id="dialogue-close-btn" aria-label="対話を閉じる">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
     </button>
   </header>
   <div class="dialogue-body">
-  <section class="north-star" aria-labelledby="goal-title">
-    <div class="north-star-top">
-      <div class="north-star-heading">
-        <span class="north-star-index">HUMAN MANDATE</span>
-        <h2 id="goal-title">長期目標</h2>
-      </div>
-      <button type="button" class="goal-edit" id="goal-edit-btn" aria-haspopup="dialog" aria-controls="goal-dialog">編集</button>
-    </div>
-    <p class="north-star-goal" id="goal-text">{}</p>
-    <button type="button" class="goal-more" id="goal-more-btn" aria-expanded="false" hidden>全文を見る</button>
-    <p class="north-star-origin" id="goal-origin">{}</p>
-    <details class="north-star-details">
-      <summary>なぜ・守る境界を見る</summary>
+  <details class="agent-context" id="agent-context">
+    <summary>
+      <span class="agent-context-label">長期目標</span>
+      <span class="agent-context-summary" id="goal-summary">読み込み中…</span>
+    </summary>
+    <div class="agent-context-body">
+      <p class="agent-context-kicker">HUMAN MANDATE</p>
+      <p class="agent-context-goal" id="goal-text">{}</p>
+      <p class="agent-context-origin" id="goal-origin">{}</p>
       <dl>
         <div><dt>なぜ</dt><dd id="goal-why">{}</dd></div>
         <div><dt>境界</dt><dd id="goal-guardrails">{}</dd></div>
       </dl>
-    </details>
-  </section>
-  <div class="dialogue-thread" id="dialogue-thread" role="region" aria-label="Factoryとの会話">
+      <button type="button" class="goal-edit" id="goal-edit-btn" aria-haspopup="dialog" aria-controls="goal-dialog">目標と境界を編集</button>
+    </div>
+  </details>
+  <div class="dialogue-thread" id="dialogue-thread" role="region" aria-label="Factoryエージェントとの会話">
     <p class="dialogue-placeholder">対話を読み込んでいます…</p>
     <noscript><p class="dialogue-placeholder">対話には JavaScript が必要です。</p></noscript>
   </div>
   <p class="sr-only" id="dialogue-announcer" aria-live="polite" aria-atomic="true"></p>
   <div class="dialogue-suggestions" id="dialogue-suggestions" aria-label="質問の候補">
+    <button type="button" class="prompt-chip" data-prompt="いまの状況は？">いまの状況は？</button>
+    <button type="button" class="prompt-chip" data-prompt="確認待ちはある？">確認待ちは？</button>
     <button type="button" class="prompt-chip" data-prompt="長期目標は？">長期目標は？</button>
-    <button type="button" class="prompt-chip" data-prompt="なぜ、この判断？">なぜ、この判断？</button>
-    <button type="button" class="prompt-chip" data-prompt="何を確認待ち？">確認待ちは？</button>
     <button type="button" class="prompt-chip" data-prompt="根拠はどこ？">根拠は？</button>
     <button type="button" class="prompt-chip" data-prompt="守る境界は？">境界は？</button>
   </div>
+  <div class="dialogue-route">
+    <label for="dialogue-agent">委任先</label>
+    <select id="dialogue-agent" aria-describedby="dialogue-route-hint">
+      <option value="factory" selected>Factory（ローカル）</option>
+    </select>
+    <span class="dialogue-route-hint" id="dialogue-route-hint">会話と目標だけを渡します</span>
+  </div>
   <form class="dialogue-composer" id="dialogue-form" autocomplete="off">
-    <label class="sr-only" for="dialogue-input">Factoryへの問い</label>
+    <label class="sr-only" for="dialogue-input">Factoryエージェントへの依頼</label>
     <textarea id="dialogue-input" rows="1" maxlength="500" placeholder="Factoryに聞く…" enterkeyhint="send"></textarea>
     <button type="submit" class="dialogue-send" id="dialogue-send" aria-label="送信する">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h13"/><path d="m12 5 7 7-7 7"/></svg>
     </button>
   </form>
-  <p class="dialogue-footnote" id="dialogue-status" role="status">記録にある事実だけを根拠に答えます。監視・承認・実行の権限は持ちません。</p>
+  <p class="dialogue-footnote" id="dialogue-status" role="status">会話はローカルに保存されます。承認は右の「承認」タブで行います。</p>
   </div>
 </dialog>"#,
         escape(&dialogue.to_string()),
@@ -908,6 +914,148 @@ fn render_goal_dialog(out: &mut String) {
     );
 }
 
+fn render_approval_card(out: &mut String, item: &Value, enabled: bool) {
+    let raw_id = item["id"].as_str().unwrap_or("");
+    if !core::approval::valid_digest(raw_id) {
+        return;
+    }
+    let id = escape(raw_id);
+    let sent = item["approval_present"].as_bool().unwrap_or(false);
+    let badge = if sent {
+        "承認を渡しました"
+    } else {
+        "確認待ち"
+    };
+    let _ = write!(
+        out,
+        r#"<article class="approval-card" data-approval-id="{id}">
+  <div class="approval-card-top">
+    <span class="approval-target">{}</span>
+    <span class="approval-badge{}">{badge}</span>
+  </div>
+  <h3 class="approval-title">{}</h3>
+  <p class="approval-change">{}</p>
+  <p class="approval-why">{}。長期目標では「{}」につながる仮説です。</p>"#,
+        escape(item["target_label"].as_str().unwrap_or("変更")),
+        if sent { " is-sent" } else { "" },
+        escape(item["title"].as_str().unwrap_or("—")),
+        escape(item["change"].as_str().unwrap_or("—")),
+        escape(
+            item["assessment"]
+                .as_str()
+                .unwrap_or("評価の要約はまだありません")
+        ),
+        escape(item["goal_link"].as_str().unwrap_or("長期目標")),
+    );
+    out.push_str(r#"<details class="approval-details"><summary>根拠と限界を見る</summary><ul>"#);
+    if let Some(evidence) = item["evidence"].as_array() {
+        for entry in evidence {
+            let _ = write!(out, "<li>{}</li>", escape(entry.as_str().unwrap_or("—")));
+        }
+    }
+    let _ = write!(
+        out,
+        r#"</ul><p>{}</p></details>"#,
+        escape(
+            item["limits"]
+                .as_str()
+                .unwrap_or("根拠の限界はまだ記録されていません。")
+        )
+    );
+    out.push_str(r#"<div class="approval-footer">"#);
+    if sent {
+        out.push_str(
+            r#"<p class="approval-sent"><span class="approval-sent-dot" aria-hidden="true"></span>control/approval にダイジェストを渡しました。次の巡回で反映されます。</p>"#,
+        );
+    } else if enabled {
+        let _ = write!(
+            out,
+            r#"<button type="button" class="approve-button" data-approve-id="{id}">内容を確認して承認する</button>"#
+        );
+    } else {
+        out.push_str(
+            r#"<p class="approval-locked">起動時に --control を指定すると、この画面から承認を渡せます。</p>"#,
+        );
+    }
+    out.push_str("</div></article>");
+}
+
+fn render_approval_pane(out: &mut String, s: &Value, active: bool) {
+    let approval = &s["approval"];
+    let enabled = approval["enabled"].as_bool().unwrap_or(false);
+    let items = approval["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let total = s["dialogue"]["pending_count"].as_u64().unwrap_or(0);
+    let hint = if enabled {
+        "内容を確認して「承認する」を押すと、管理された control/approval にダイジェストを渡します。次の巡回で再評価・適用されます。"
+    } else {
+        "この画面は内容の確認用です。承認を渡すには、ダッシュボードを --control <DIR> 付きで起動します。"
+    };
+    let _ = write!(
+        out,
+        r#"<div class="{}" id="approvals" data-pane="approval" data-initial="{}">
+  <div class="approval-intro">
+    <div>
+      <h3>確認待ちの変更</h3>
+      <p id="approval-hint"{}>{hint}</p>
+    </div>
+    <span class="approval-total" id="approval-total">{total}件</span>
+  </div>
+  <div class="card-stack approval-stack" id="approval-stack">"#,
+        if active {
+            "inspector-pane is-active"
+        } else {
+            "inspector-pane"
+        },
+        escape(&approval.to_string()),
+        if enabled {
+            ""
+        } else {
+            " class=\"is-disabled\""
+        },
+    );
+    if items.is_empty() {
+        out.push_str(r#"<div class="empty-card">確認待ちの変更はありません</div>"#);
+    } else {
+        for item in items {
+            render_approval_card(out, item, enabled);
+        }
+    }
+    out.push_str(
+        r#"</div><p class="sr-only" id="approval-announcer" role="status" aria-live="polite"></p></div>"#,
+    );
+}
+
+fn render_approval_dialog(out: &mut String) {
+    out.push_str(
+        r#"<dialog id="approval-dialog" class="goal-dialog approval-dialog" aria-labelledby="approval-dialog-title">
+  <form id="approval-form" novalidate>
+    <div class="goal-dialog-head">
+      <div>
+        <span class="north-star-index">APPROVAL / HUMAN CONFIRMATION</span>
+        <h2 id="approval-dialog-title">この候補を承認しますか？</h2>
+      </div>
+      <button type="button" class="goal-dialog-close" id="approval-close-btn" aria-label="閉じる">×</button>
+    </div>
+    <div class="approval-confirm-summary">
+      <span class="approval-target" id="approval-confirm-target"></span>
+      <strong id="approval-confirm-title"></strong>
+      <span id="approval-confirm-change"></span>
+      <code id="approval-confirm-digest"></code>
+    </div>
+    <p class="goal-dialog-lead">承認すると、管理された control/approval にこのダイジェストを書き込みます。次の巡回で監視・再評価のうえ適用されます。この画面から取り消すことはできません。</p>
+    <p class="goal-dialog-error" id="approval-form-error" role="alert" hidden></p>
+    <div class="goal-dialog-actions">
+      <button type="button" class="goal-cancel" id="approval-cancel-btn">キャンセル</button>
+      <button type="submit" class="goal-save" id="approval-confirm-btn">承認を渡す</button>
+    </div>
+  </form>
+</dialog>"#,
+    );
+}
+
 fn render_right_rail(
     out: &mut String,
     s: &Value,
@@ -929,6 +1077,7 @@ fn render_right_rail(
         .unwrap_or(&[]);
     let event_slice = s["events"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let eval_cases = sorted_eval_cases(&replay["evaluation"]);
+    let approvals_active = s["dialogue"]["pending_count"].as_u64().unwrap_or(0) > 0;
 
     out.push_str(r#"<aside class="rail-column" aria-label="コンパニオン＆詳細インスペクター">"#);
     render_crt_mascot(
@@ -965,9 +1114,15 @@ fn render_right_rail(
     } else {
         let _ = write!(
             out,
-            r#"<button type="button" class="hw-tab is-active" role="tab" aria-selected="true" data-tab="issues" aria-label="ローカル Issue"><span class="hw-tab-dot"></span><span>ISSUE</span><span class="hw-tab-count" id="issues-count">{}</span></button>
+            r#"<button type="button" class="hw-tab{}" role="tab" aria-selected="{}" data-tab="approval" aria-label="人の確認待ちを承認"><span class="hw-tab-dot"></span><span>承認</span><span class="hw-tab-count" id="approval-count">{}</span></button>
+    <button type="button" class="hw-tab{}" role="tab" aria-selected="{}" data-tab="issues" aria-label="ローカル Issue"><span class="hw-tab-dot"></span><span>ISSUE</span><span class="hw-tab-count" id="issues-count">{}</span></button>
     <button type="button" class="hw-tab" role="tab" aria-selected="false" data-tab="swarm" aria-label="Swarm 掲示板と実行イベント"><span class="hw-tab-dot"></span><span>SWARM</span><span class="hw-tab-count" id="events-count">{}</span></button>
     <button type="button" class="hw-tab" role="tab" aria-selected="false" data-tab="rsi" aria-label="RSI差分"><span class="hw-tab-dot"></span><span>RSI差分</span><span class="hw-tab-count">{}</span></button>"#,
+            if approvals_active { " is-active" } else { "" },
+            if approvals_active { "true" } else { "false" },
+            s["dialogue"]["pending_count"].as_u64().unwrap_or(0),
+            if approvals_active { "" } else { " is-active" },
+            if approvals_active { "false" } else { "true" },
             issue_slice.len(),
             s["cycle_board"]["total"]
                 .as_u64()
@@ -978,9 +1133,11 @@ fn render_right_rail(
     out.push_str("</div>");
 
     if !lan {
+        render_approval_pane(out, s, approvals_active);
         // Pane 1: Local Issues Ticket Cards
-        out.push_str(
-            r#"<div class="inspector-pane is-active" data-pane="issues">
+        let _ = write!(
+            out,
+            r#"<div class="inspector-pane{}" data-pane="issues">
     <div class="issue-tools">
       <div class="chip-filters" role="tablist" aria-label="Issue種別フィルタ">
         <button type="button" class="filter-chip active" role="tab" aria-selected="true" data-filter="all">すべて</button>
@@ -989,6 +1146,7 @@ fn render_right_rail(
       </div>
       <label class="dark-search" aria-label="領域・症状で絞込">
         "#,
+            if approvals_active { "" } else { " is-active" },
         );
         out.push_str(ICON_SEARCH);
         out.push_str(
@@ -1327,6 +1485,7 @@ fn render(
     if !lan {
         render_dialogue_drawer(&mut out, s);
         render_goal_dialog(&mut out);
+        render_approval_dialog(&mut out);
     }
     out.push_str(r#"<script src="/dashboard.js" defer></script></body></html>"#);
     out
@@ -1340,10 +1499,20 @@ pub fn dashboard(
     path: &Path,
     port: u16,
     proxy_config: Option<(&str, &[String], bool)>,
+    control: Option<&Path>,
+    agents: Option<&core::subagents::Registry>,
 ) -> Result<()> {
     let proxy = proxy_config
         .map(|(host, users, oidc)| ProxyView::new(host, users, oidc))
         .transpose()?;
+    ensure!(
+        !(proxy.is_some() && (control.is_some() || agents.is_some())),
+        "proxy dashboards are read-only; do not pass --control or --agent-config"
+    );
+    let control = control.map(Path::canonicalize).transpose()?;
+    if let Some(control) = &control {
+        ensure!(control.is_dir(), "control directory does not exist");
+    }
     let replay = core::demo()?;
     let (server, host) = listen(Ipv4Addr::LOCALHOST, port)?;
     let aggregate = proxy.is_some();
@@ -1360,10 +1529,12 @@ pub fn dashboard(
         if !allowed {
             reply(request, 403, "text/plain", "Forbidden".into());
         } else if request.method() == &Method::Post {
-            if aggregate || url != "/api/dialogue" {
+            if aggregate || !matches!(url, "/api/dialogue" | "/api/approval") {
                 reply(request, 404, "text/plain", "Not found".into());
+            } else if url == "/api/approval" {
+                handle_approval(request, path, &host, control.as_deref());
             } else {
-                handle_dialogue(request, path, &host);
+                handle_dialogue(request, path, &host, agents);
             }
         } else if request.method() != &Method::Get
             || !matches!(url, "/" | "/api/status" | "/dashboard.js")
@@ -1378,7 +1549,14 @@ pub fn dashboard(
         } else if url == "/dashboard.js" {
             reply(request, 404, "text/plain", "Not found".into());
         } else {
-            match snapshot_with_report(path, after, aggregate, !aggregate) {
+            match snapshot_with_context(
+                path,
+                after,
+                aggregate,
+                !aggregate,
+                control.as_deref(),
+                agents,
+            ) {
                 Ok((state, report)) if url == "/" => {
                     let body = render(&state, report.as_ref(), &replay, aggregate, after);
                     reply(request, 200, "text/html", body);

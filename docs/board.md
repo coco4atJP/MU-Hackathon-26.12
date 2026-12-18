@@ -42,7 +42,7 @@ factory_notes cycle-status
 
 `board --config ... list` と `cycle-status` の `board` は、進行中を優先した直近 128 カードと最近の 64 イベントを返します。作業履歴の表示に使っていた `board --run ...` も引き続き使えます。掲示板のイベントは約 2,048 件で順次入れ替えます。試行記録、証拠、統合履歴は別に残ります。
 
-ローカルダッシュボードの SWARM 欄では部署別の未完了件数、最近の未完了作業 8 件、最新イベント 12 件、自己改善の承認待ちを確認できます。予約・承認の操作はできません。画面描画の入口は [`src/http/dashboard.rs`](../src/http/dashboard.rs)（フロントエンドは [`src/http/dashboard.js`](../src/http/dashboard.js) / [`src/http/dashboard.css`](../src/http/dashboard.css)）、ボード履歴の取り込みと集計は [`src/board.rs`](../src/board.rs) です。
+ローカルダッシュボードの SWARM 欄では部署別の未完了件数、最近の未完了作業 8 件、最新イベント 12 件、自己改善の承認待ちを確認できます。この欄では予約・承認の操作はできません。同じ画面の別セクション「承認」タブは `--control` を付けて起動したときだけ承認を渡せます（[対話と承認の境界](dialogue.md)）。画面描画の入口は [`src/http/dashboard.rs`](../src/http/dashboard.rs)（フロントエンドは [`src/http/dashboard.js`](../src/http/dashboard.js) / [`src/http/dashboard.css`](../src/http/dashboard.css)）、ボード履歴の取り込みと集計は [`src/board.rs`](../src/board.rs) です。
 
 ## 自動取得・予約・外部エージェント
 

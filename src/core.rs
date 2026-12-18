@@ -1,4 +1,5 @@
 //! Public Factory API. Keep the CLI, adapters and daemon independent of module layout.
+pub mod approval;
 pub mod cycle;
 mod decision;
 mod decision_remote;
@@ -15,6 +16,7 @@ mod pilot_worker;
 pub mod release_ledger;
 mod rsi;
 mod sample_git;
+pub mod subagents;
 pub mod swarm_demo;
 mod triage;
 pub mod work_orders;
@@ -61,6 +63,7 @@ pub fn db(path: &Path) -> Result<Connection> {
     }
     inbox::ensure_cursor_classifier(&c)?;
     dialogue::ensure(&c)?;
+    approval::ensure(&c)?;
     Ok(c)
 }
 

@@ -20,13 +20,11 @@ CREATE TABLE IF NOT EXISTS dialogue_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     role TEXT NOT NULL CHECK(role IN ('human','factory')),
     body TEXT NOT NULL,
-    at TEXT NOT NULL
+    at TEXT NOT NULL,
+    agent TEXT
 );
 CREATE INDEX IF NOT EXISTS dialogue_messages_order ON dialogue_messages(id);
-CREATE TABLE IF NOT EXISTS dialogue_alignments (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    subject TEXT NOT NULL,
-    choice TEXT NOT NULL CHECK(choice IN ('agree','hold','review')),
+CREATE TABLE IF NOT EXISTS dashboard_approvals (
+    digest TEXT PRIMARY KEY,
     at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS dialogue_alignments_subject ON dialogue_alignments(subject,id);

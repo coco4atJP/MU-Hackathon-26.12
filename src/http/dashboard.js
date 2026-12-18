@@ -1,11 +1,14 @@
 (() => {
   const SVG_NS = "http://www.w3.org/2000/svg";
   const CHEERS = ["ヨシ!", "確認中!", "おまかせ!"];
-  const STANCE_LABELS = { agree: "合意", hold: "保留", review: "見直したい" };
   const DIALOGUE_INTRO =
-    "工場の判断を、記録に沿って説明します。長期目標や、いま確認していることを聞いてください。";
+    "工場の状況や判断について話せます。調査を任せたいときは、下の「委任先」を切り替えてください。";
   const DIALOGUE_DEFAULT_STATUS =
-    "記録にある事実だけを根拠に答えます。監視・承認・実行の権限は持ちません。";
+    "会話はローカルに保存されます。承認は右の「承認」タブで行います。";
+  const APPROVAL_HINT_ENABLED =
+    "内容を確認して「承認する」を押すと、管理された control/approval にダイジェストを渡します。次の巡回で再評価・適用されます。";
+  const APPROVAL_HINT_DISABLED =
+    "この画面は内容の確認用です。承認を渡すには、ダッシュボードを --control <DIR> 付きで起動します。";
 
   const state = {
     tab: document.documentElement.dataset.lan === "true" ? "rsi" : "issues",
@@ -22,12 +25,16 @@
     dialogueSignature: null,
     dialogueChangedAt: 0,
     dialogueLastMessageKey: null,
-    dialogueAgendaId: null,
     dialogueBusy: false,
     dialogueInitialized: false,
+    dialogueAgentsReady: false,
     dialogueNoticeTimer: null,
     goalBusy: false,
     mascotSayBeforeDialogue: null,
+    approval: null,
+    approvalSignature: null,
+    approvalTarget: null,
+    approvalBusy: false,
   };
 
   const root = document.documentElement;
@@ -126,9 +133,6 @@
     if (send) send.disabled = busy;
     const edit = $("goal-edit-btn");
     if (edit) edit.disabled = busy;
-    for (const btn of document.querySelectorAll(".stance-btn")) {
-      btn.disabled = busy;
-    }
   }
 
   function setGoalBusy(busy) {
@@ -148,16 +152,45 @@
     el.textContent = message || "";
   }
 
-  function buildDialogueMessage(role, body, at, pending = false) {
+  function dialogueAgentItems(dialogue) {
+    const items =
+      dialogue && dialogue.agents && Array.isArray(dialogue.agents.items)
+        ? dialogue.agents.items
+        : [];
+    const valid = items.filter(
+      (item) => item && typeof item.id === "string" && typeof item.label === "string"
+    );
+    return valid.length
+      ? valid
+      : [{ id: "factory", label: "Factory（ローカル）", kind: "local" }];
+  }
+
+  function dialogueAgentLabel(id) {
+    const items = dialogueAgentItems(state.dialogue);
+    if (id === "factory" || !id) return "Factory（ローカル）";
+    const match = items.find((item) => item.id === id);
+    return match ? match.label : id;
+  }
+
+  function buildDialogueMessage(role, body, at, pending = false, agent = null) {
     const isHuman = role === "human";
+    const agentId = !isHuman && agent && agent !== "factory" ? String(agent) : "factory";
+    const senderLabel =
+      agentId === "factory" ? "FACTORY" : dialogueAgentLabel(agentId).toUpperCase();
+    const avatarText =
+      agentId === "factory"
+        ? "F"
+        : Array.from(dialogueAgentLabel(agentId).trim())[0]?.toUpperCase() || "A";
     const wrap = makeDialogueNode("div", "message");
     wrap.classList.toggle("is-human", isHuman);
     wrap.classList.toggle("is-pending", pending);
+    if (agentId !== "factory") wrap.dataset.agent = agentId;
 
     const meta = makeDialogueNode("div", "msg-meta");
-    const avatar = makeDialogueNode("span", "msg-avatar", isHuman ? "あ" : "F");
+    const avatar = makeDialogueNode("span", "msg-avatar", isHuman ? "あ" : avatarText);
     avatar.setAttribute("aria-hidden", "true");
-    const label = makeDialogueNode("span", "", isHuman ? "あなた" : "FACTORY");
+    const label = makeDialogueNode("span", "", isHuman ? "あなた" : senderLabel);
+    if (!isHuman && agentId !== "factory") label.className = "msg-agent-name";
     meta.append(avatar, label);
     if (at) {
       const time = document.createElement("time");
@@ -172,146 +205,52 @@
     return wrap;
   }
 
-  function buildDecisionCard(agenda, index, dialogue) {
-    const brief = agenda[index] || {};
-    const category = [
-      "pending",
-      "applied",
-      "stopped",
-      "recorded",
-      "superseded",
-      "reverted",
-    ].includes(brief.category)
-      ? brief.category
-      : "recorded";
-    const card = makeDialogueNode("section", "decision-card");
-    card.dataset.state = category;
-    card.dataset.agendaId = brief.id || "";
-    card.setAttribute("aria-label", `いまの判断: ${brief.title || "—"}`);
-
-    const top = makeDialogueNode("div", "decision-top");
-    top.appendChild(
-      makeDialogueNode(
-        "span",
-        "decision-index",
-        agenda.length > 1 ? `DECISION BRIEF · ${index + 1}/${agenda.length}` : "DECISION BRIEF"
-      )
-    );
-    if (agenda.length > 1) {
-      const nav = makeDialogueNode("div", "decision-nav");
-      const previous = makeDialogueNode("button", "", "‹");
-      previous.type = "button";
-      previous.dataset.agendaStep = "-1";
-      previous.setAttribute("aria-label", "前の判断");
-      const next = makeDialogueNode("button", "", "›");
-      next.type = "button";
-      next.dataset.agendaStep = "1";
-      next.setAttribute("aria-label", "次の判断");
-      nav.append(previous, next);
-      top.appendChild(nav);
+  function syncDialogueAgentUi() {
+    const select = $("dialogue-agent");
+    const input = $("dialogue-input");
+    const hint = $("dialogue-route-hint");
+    if (!select) return;
+    const chosen = select.value || "factory";
+    const label = dialogueAgentLabel(chosen);
+    if (input) {
+      input.placeholder = chosen === "factory" ? "Factoryに聞く…" : `${label}に依頼する…`;
     }
-    const status = makeDialogueNode("span", "decision-status", brief.status_label || "記録あり");
-    status.dataset.state = category;
-    top.appendChild(status);
-    card.appendChild(top);
-
-    card.appendChild(makeDialogueNode("h3", "decision-title", brief.title || "—"));
-    if (brief.change) {
-      card.appendChild(makeDialogueNode("p", "decision-change", brief.change));
+    if (hint) {
+      hint.textContent =
+        chosen === "factory"
+          ? "工場の記録をもとに応答します"
+          : "会話と長期目標を委任先に渡します";
     }
-    const why = makeDialogueNode(
-      "p",
-      "decision-why",
-      `${brief.assessment || "評価の要約はまだありません"}。長期目標では「${brief.goal_link || "—"}」につながる仮説です。`
-    );
-    card.appendChild(why);
+  }
 
-    const details = document.createElement("details");
-    details.className = "decision-details";
-    const summary = document.createElement("summary");
-    summary.textContent = "根拠と限界を見る";
-    details.appendChild(summary);
-    if (Array.isArray(brief.evidence) && brief.evidence.length > 0) {
-      const list = document.createElement("ul");
-      for (const item of brief.evidence) {
-        list.appendChild(makeDialogueNode("li", "", String(item)));
+  function syncDialogueAgents(listing) {
+    const select = $("dialogue-agent");
+    if (!select) return;
+    const first = !state.dialogueAgentsReady;
+    const previous = select.value;
+    const items = dialogueAgentItems({ agents: listing });
+    select.replaceChildren();
+    for (const item of items) {
+      const option = document.createElement("option");
+      option.value = item.id;
+      option.textContent = item.label;
+      select.appendChild(option);
+    }
+    let stored = "";
+    if (first) {
+      try {
+        stored = window.localStorage.getItem("factory-dialogue-agent") || "";
+      } catch (_) {
+        stored = "";
       }
-      details.appendChild(list);
     }
-    details.appendChild(
-      makeDialogueNode("p", "", brief.limits || "根拠の限界はまだ記録されていません。")
-    );
-    card.appendChild(details);
-
-    const actions = makeDialogueNode("div", "decision-actions");
-    actions.setAttribute("role", "group");
-    actions.setAttribute("aria-label", "この判断への受け止め");
-    const alignment = (Array.isArray(dialogue.alignments) ? dialogue.alignments : []).find(
-      (item) => item && item.subject === brief.id
-    );
-    for (const [choice, label] of Object.entries(STANCE_LABELS)) {
-      const btn = makeDialogueNode("button", "stance-btn", label);
-      btn.type = "button";
-      btn.dataset.align = choice;
-      btn.dataset.choice = choice;
-      btn.dataset.subject = brief.id || "";
-      const selected = Boolean(alignment && alignment.choice === choice);
-      btn.classList.toggle("is-selected", selected);
-      btn.setAttribute("aria-pressed", selected ? "true" : "false");
-      btn.disabled = state.dialogueBusy;
-      actions.appendChild(btn);
-    }
-    card.appendChild(actions);
-
-    const saved = makeDialogueNode("p", "decision-saved");
-    if (alignment) {
-      const when = formatMessageTime(alignment.at);
-      saved.append(
-        document.createTextNode("あなたの記録: "),
-        makeDialogueNode("strong", "", STANCE_LABELS[alignment.choice] || alignment.choice)
-      );
-      if (when) saved.append(document.createTextNode(` · ${when}`));
-    } else {
-      saved.textContent = "あなたの受け止めは、まだ記録されていません。";
-    }
-    card.appendChild(saved);
-    card.appendChild(
-      makeDialogueNode(
-        "p",
-        "decision-note",
-        "この記録は、承認・停止・マージを実行する権限ではありません。既存の制御ファイルも変更しません。"
-      )
-    );
-    return card;
-  }
-
-  function syncGoalMore(reset = false) {
-    const text = $("goal-text");
-    const btn = $("goal-more-btn");
-    if (!text || !btn) return;
-    if (reset) {
-      text.classList.remove("is-expanded");
-      btn.setAttribute("aria-expanded", "false");
-      btn.textContent = "全文を見る";
-    }
-    const expanded = text.classList.contains("is-expanded");
-    if (expanded) {
-      btn.hidden = false;
-      btn.setAttribute("aria-expanded", "true");
-      btn.textContent = "折りたたむ";
-    } else {
-      btn.hidden = text.scrollHeight <= text.clientHeight + 1;
-      btn.setAttribute("aria-expanded", "false");
-      btn.textContent = "全文を見る";
-    }
-  }
-
-  function toggleGoalMore() {
-    const text = $("goal-text");
-    const btn = $("goal-more-btn");
-    if (!text || !btn) return;
-    text.classList.toggle("is-expanded");
-    syncGoalMore(false);
+    const fallback = (listing && listing.default) || items[0].id;
+    let wanted = first ? stored || fallback : previous || fallback;
+    if (!items.some((item) => item.id === wanted)) wanted = fallback;
+    if (!items.some((item) => item.id === wanted)) wanted = items[0].id;
+    select.value = wanted;
+    state.dialogueAgentsReady = true;
+    syncDialogueAgentUi();
   }
 
   function renderDialogue(dialogue, options = {}) {
@@ -327,25 +266,18 @@
     const previousScroll = thread.scrollTop;
     const wasNearBottom =
       thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
-    const active = document.activeElement;
-    let focusSelector = null;
-    if (active instanceof HTMLElement && thread.contains(active)) {
-      if (active.dataset.align && active.dataset.subject) {
-        focusSelector = `.stance-btn[data-subject="${active.dataset.subject}"][data-align="${active.dataset.align}"]`;
-      } else if (active.dataset.agendaStep) {
-        focusSelector = `[data-agenda-step="${active.dataset.agendaStep}"]`;
-      }
-    }
     state.dialogue = dialogue;
     state.dialogueSignature = signature;
     state.dialogueChangedAt = Date.now();
+    if (dialogue.agents) syncDialogueAgents(dialogue.agents);
 
     const goal = dialogue.goal && typeof dialogue.goal === "object" ? dialogue.goal : {};
     const goalText = $("goal-text");
-    if (goalText) {
-      goalText.textContent = goal.long_term_goal || "—";
-      goalText.title = goal.long_term_goal || "";
-      syncGoalMore(true);
+    if (goalText) goalText.textContent = goal.long_term_goal || "—";
+    const goalSummary = $("goal-summary");
+    if (goalSummary) {
+      goalSummary.textContent = goal.long_term_goal || "—";
+      goalSummary.title = goal.long_term_goal || "";
     }
     const goalWhy = $("goal-why");
     if (goalWhy) goalWhy.textContent = goal.why || "—";
@@ -354,16 +286,11 @@
     const goalOrigin = $("goal-origin");
     if (goalOrigin) goalOrigin.textContent = formatGoalOrigin(goal);
 
-    const agenda = Array.isArray(dialogue.agenda) ? dialogue.agenda : [];
-    let index = agenda.findIndex((item) => item && item.id === state.dialogueAgendaId);
-    if (index < 0) index = 0;
-    state.dialogueAgendaId = agenda[index] ? agenda[index].id : null;
-
     thread.replaceChildren();
     const messages = Array.isArray(dialogue.messages) ? dialogue.messages : [];
     const lastMessage = messages.length ? messages[messages.length - 1] : null;
     const lastMessageKey = lastMessage
-      ? `${messages.length}:${lastMessage.role}:${lastMessage.at || ""}:${String(lastMessage.body || "").slice(0, 48)}`
+      ? `${messages.length}:${lastMessage.role}:${lastMessage.agent || ""}:${lastMessage.at || ""}:${String(lastMessage.body || "").slice(0, 48)}`
       : "";
     const announceReply =
       state.dialogueInitialized &&
@@ -378,29 +305,25 @@
       for (const message of messages) {
         if (!message || (message.role !== "human" && message.role !== "factory")) continue;
         thread.appendChild(
-          buildDialogueMessage(message.role, String(message.body || ""), message.at)
+          buildDialogueMessage(
+            message.role,
+            String(message.body || ""),
+            message.at,
+            false,
+            message.agent || null
+          )
         );
       }
     }
-    if (agenda.length === 0) {
-      const empty = makeDialogueNode("div", "dialogue-empty");
-      empty.append(
-        makeDialogueNode("strong", "", "いま確認を待つ判断はありません"),
-        document.createTextNode(
-          "次の改善提案が届くと、ここに理由と根拠が並びます。長期目標はいつでも編集できます。"
-        )
-      );
-      thread.appendChild(empty);
-    } else {
-      thread.appendChild(buildDecisionCard(agenda, index, dialogue));
-    }
     if (announceReply) {
       const announcer = $("dialogue-announcer");
-      if (announcer) announcer.textContent = `Factory: ${lastMessage.body}`;
-    }
-    if (focusSelector) {
-      const restored = thread.querySelector(focusSelector);
-      if (restored) restored.focus({ preventScroll: true });
+      if (announcer) {
+        const sender =
+          lastMessage.agent && lastMessage.agent !== "factory"
+            ? dialogueAgentLabel(lastMessage.agent)
+            : "Factory";
+        announcer.textContent = `${sender}: ${lastMessage.body}`;
+      }
     }
 
     if (options.forceScroll || firstRender || wasNearBottom) {
@@ -469,7 +392,6 @@
       );
     }
     requestAnimationFrame(() => {
-      syncGoalMore(false);
       scrollDialogueToBottom();
       const input = $("dialogue-input");
       if (input && !state.dialogueBusy) input.focus({ preventScroll: true });
@@ -502,6 +424,8 @@
   async function sendDialogueMessage(rawText) {
     if (state.dialogueBusy || state.goalBusy) return;
     const input = $("dialogue-input");
+    const agentSelect = $("dialogue-agent");
+    const agent = (agentSelect && agentSelect.value) || "factory";
     const fromComposer = typeof rawText !== "string";
     const text = String(fromComposer ? (input ? input.value : "") : rawText).trim();
     if (!text) return;
@@ -515,7 +439,7 @@
       }
       thread.append(
         buildDialogueMessage("human", text, ""),
-        buildDialogueMessage("factory", "記録を確認しています", "", true)
+        buildDialogueMessage("factory", "応答を待っています…", "", true, agent)
       );
       thread.scrollTop = thread.scrollHeight;
     }
@@ -524,12 +448,12 @@
       input.style.height = "auto";
     }
     try {
-      const dialogue = await postDialogue({ action: "ask", message: text });
+      const dialogue = await postDialogue({ action: "ask", message: text, agent });
       state.dialogueBusy = false;
       renderDialogue(dialogue, { forceScroll: true });
       setDialogueStatus("応答を記録しました。", "ok");
       if (input && !state.dialogueBusy) input.focus({ preventScroll: true });
-    } catch (_) {
+    } catch (error) {
       state.dialogueBusy = false;
       renderDialogue(state.dialogue, { force: true, forceScroll: true });
       if (input && fromComposer) {
@@ -537,30 +461,12 @@
         autoGrowDialogueInput();
         input.focus({ preventScroll: true });
       }
-      setDialogueStatus("送信できませんでした。記録は変更されていません。", "error");
-    } finally {
-      syncDialogueBusy();
-    }
-  }
-
-  async function alignDecision(subject, choice) {
-    if (state.dialogueBusy || state.goalBusy || !subject || !choice) return;
-    state.dialogueBusy = true;
-    syncDialogueBusy();
-    setDialogueStatus("受け止めを記録しています…");
-    try {
-      const dialogue = await postDialogue({ action: "align", subject, choice });
-      state.dialogueBusy = false;
-      state.dialogueAgendaId = subject;
-      renderDialogue(dialogue, { forceScroll: false });
-      setDialogueStatus(`「${STANCE_LABELS[choice] || choice}」として記録しました。`, "ok");
-      const selected = document.querySelector(
-        `.stance-btn[data-subject="${subject}"][data-align="${choice}"]`
+      setDialogueStatus(
+        error && error.status === 502
+          ? `${dialogueAgentLabel(agent)}から応答を得られませんでした。記録は変更されていません。`
+          : "送信できませんでした。記録は変更されていません。",
+        "error"
       );
-      if (selected) selected.focus({ preventScroll: true });
-    } catch (_) {
-      state.dialogueBusy = false;
-      setDialogueStatus("記録できませんでした。入力と記録は変わっていません。", "error");
     } finally {
       syncDialogueBusy();
     }
@@ -618,6 +524,243 @@
     }
   }
 
+  function approvalItems(approval) {
+    const items = approval && Array.isArray(approval.items) ? approval.items : [];
+    return items.filter(
+      (item) => item && typeof item.id === "string" && /^[0-9a-f]{64}$/.test(item.id)
+    );
+  }
+
+  function buildApprovalCard(item, enabled) {
+    const sent = Boolean(item.approval_present);
+    const card = makeDialogueNode("article", "approval-card");
+    card.dataset.approvalId = item.id;
+    const top = makeDialogueNode("div", "approval-card-top");
+    top.append(
+      makeDialogueNode("span", "approval-target", String(item.target_label || "変更")),
+      makeDialogueNode(
+        "span",
+        `approval-badge${sent ? " is-sent" : ""}`,
+        sent ? "承認を渡しました" : "確認待ち"
+      )
+    );
+    card.append(top);
+    card.appendChild(makeDialogueNode("h3", "approval-title", String(item.title || "—")));
+    card.appendChild(
+      makeDialogueNode("p", "approval-change", String(item.change || "—"))
+    );
+    card.appendChild(
+      makeDialogueNode(
+        "p",
+        "approval-why",
+        `${item.assessment || "評価の要約はまだありません"}。長期目標では「${item.goal_link || "長期目標"}」につながる仮説です。`
+      )
+    );
+    const details = document.createElement("details");
+    details.className = "approval-details";
+    const summary = document.createElement("summary");
+    summary.textContent = "根拠と限界を見る";
+    details.appendChild(summary);
+    const list = document.createElement("ul");
+    for (const entry of Array.isArray(item.evidence) ? item.evidence : []) {
+      list.appendChild(makeDialogueNode("li", "", String(entry)));
+    }
+    if (list.children.length) details.appendChild(list);
+    details.appendChild(
+      makeDialogueNode(
+        "p",
+        "",
+        String(item.limits || "根拠の限界はまだ記録されていません。")
+      )
+    );
+    card.appendChild(details);
+
+    const footer = makeDialogueNode("div", "approval-footer");
+    if (sent) {
+      const line = makeDialogueNode("p", "approval-sent");
+      line.append(makeDialogueNode("span", "approval-sent-dot"));
+      line.appendChild(
+        document.createTextNode(
+          item.requested_at
+            ? `${formatMessageTime(item.requested_at)} に control/approval へダイジェストを渡しました。次の巡回で反映されます。`
+            : "control/approval に同じダイジェストがあります。次の巡回で反映されます。"
+        )
+      );
+      footer.appendChild(line);
+    } else if (enabled) {
+      const button = makeDialogueNode(
+        "button",
+        "approve-button",
+        "内容を確認して承認する"
+      );
+      button.type = "button";
+      button.dataset.approveId = item.id;
+      footer.appendChild(button);
+    } else {
+      footer.appendChild(
+        makeDialogueNode(
+          "p",
+          "approval-locked",
+          "起動時に --control を指定すると、この画面から承認を渡せます。"
+        )
+      );
+    }
+    card.appendChild(footer);
+    return card;
+  }
+
+  function renderApprovals(approval) {
+    const stack = $("approval-stack");
+    if (!stack) return;
+    const view =
+      approval && typeof approval === "object"
+        ? approval
+        : { enabled: false, items: [] };
+    state.approval = view;
+    const enabled = Boolean(view.enabled);
+    const items = approvalItems(view);
+    const hint = $("approval-hint");
+    if (hint) {
+      hint.textContent = enabled ? APPROVAL_HINT_ENABLED : APPROVAL_HINT_DISABLED;
+      hint.classList.toggle("is-disabled", !enabled);
+    }
+    const pending = Number(state.dialogue && state.dialogue.pending_count) || items.length;
+    const tabCount = $("approval-count");
+    if (tabCount) tabCount.textContent = String(pending);
+    const total = $("approval-total");
+    if (total) total.textContent = `${pending}件`;
+    const signature = JSON.stringify(view);
+    if (signature === state.approvalSignature) return;
+    state.approvalSignature = signature;
+    stack.replaceChildren();
+    if (!items.length) {
+      stack.appendChild(makeDialogueNode("div", "empty-card", "確認待ちの変更はありません"));
+      return;
+    }
+    for (const item of items) stack.appendChild(buildApprovalCard(item, enabled));
+  }
+
+  function setApprovalBusy(busy) {
+    state.approvalBusy = busy;
+    for (const id of ["approval-cancel-btn", "approval-confirm-btn", "approval-close-btn"]) {
+      const el = $(id);
+      if (el) el.disabled = busy;
+    }
+    const confirm = $("approval-confirm-btn");
+    if (confirm) confirm.textContent = busy ? "承認を渡しています…" : "承認を渡す";
+  }
+
+  function setApprovalError(message) {
+    const el = $("approval-form-error");
+    if (!el) return;
+    el.hidden = !message;
+    el.textContent = message || "";
+  }
+
+  function closeApprovalDialog(force = false) {
+    const dialog = $("approval-dialog");
+    if (!dialog || !dialog.open || (state.approvalBusy && !force)) return;
+    if (typeof dialog.close === "function") dialog.close();
+    else dialog.removeAttribute("open");
+  }
+
+  function openApprovalDialog(digest) {
+    if (!digest || state.approvalBusy) return;
+    const item = approvalItems(state.approval).find((entry) => entry.id === digest);
+    const dialog = $("approval-dialog");
+    if (!item || item.approval_present || !dialog) return;
+    state.approvalTarget = item;
+    $("approval-confirm-target").textContent = String(item.target_label || "変更");
+    $("approval-confirm-title").textContent = String(item.title || "—");
+    $("approval-confirm-change").textContent = String(item.change || "—");
+    $("approval-confirm-digest").textContent = `digest ${digest.slice(0, 16)}…`;
+    setApprovalError("");
+    setApprovalBusy(false);
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+    const cancel = $("approval-cancel-btn");
+    if (cancel) cancel.focus({ preventScroll: true });
+  }
+
+  async function submitApproval(event) {
+    event.preventDefault();
+    if (state.approvalBusy || !state.approvalTarget) return;
+    const digest = state.approvalTarget.id;
+    setApprovalError("");
+    setApprovalBusy(true);
+    try {
+      const res = await fetch("/api/approval", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "approve", digest }),
+      });
+      let data = null;
+      try {
+        data = await res.json();
+      } catch (_) {
+        data = null;
+      }
+      if (!res.ok || !data || !data.ok || !data.approval) {
+        const error = new Error("approval request failed");
+        error.status = res.status;
+        throw error;
+      }
+      setApprovalBusy(false);
+      state.approvalTarget = null;
+      closeApprovalDialog(true);
+      renderApprovals(data.approval);
+      const announcer = $("approval-announcer");
+      if (announcer) announcer.textContent = "承認を渡しました。次の巡回で反映されます。";
+    } catch (error) {
+      setApprovalBusy(false);
+      setApprovalError(
+        error && error.status === 409
+          ? "この候補はもう確認待ちではないか、別の承認が入っています。画面を更新して確認してください。"
+          : "承認を渡せませんでした。記録は変更されていません。しばらくしてからお試しください。"
+      );
+    }
+  }
+
+  function setupApprovals() {
+    if (isLan) return;
+    const pane = $("approvals");
+    if (pane && pane.dataset.initial) {
+      try {
+        renderApprovals(JSON.parse(pane.dataset.initial));
+      } catch (_) {
+        // The next poll will fill the pane from /api/status.
+      }
+      delete pane.dataset.initial;
+    }
+    const stack = $("approval-stack");
+    if (stack) {
+      stack.addEventListener("click", (event) => {
+        const target =
+          event.target instanceof Element ? event.target.closest("[data-approve-id]") : null;
+        if (target) openApprovalDialog(target.dataset.approveId || "");
+      });
+    }
+    const form = $("approval-form");
+    if (form) form.addEventListener("submit", submitApproval);
+    for (const id of ["approval-cancel-btn", "approval-close-btn"]) {
+      const button = $(id);
+      if (button) button.addEventListener("click", () => closeApprovalDialog());
+    }
+    const dialog = $("approval-dialog");
+    if (dialog) {
+      dialog.addEventListener("cancel", (event) => {
+        if (state.approvalBusy) event.preventDefault();
+      });
+      dialog.addEventListener("click", (event) => {
+        if (event.target === dialog && !state.approvalBusy) dialog.close();
+      });
+      dialog.addEventListener("close", () => {
+        setApprovalError("");
+      });
+    }
+  }
+
   function setupDialogue() {
     const drawer = $("dialogue-drawer");
     if (!drawer || isLan) return;
@@ -638,14 +781,16 @@
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Escape" || !drawer.open) return;
       const goalDialog = $("goal-dialog");
-      if (goalDialog && goalDialog.open) return;
+      const approvalDialog = $("approval-dialog");
+      if ((goalDialog && goalDialog.open) || (approvalDialog && approvalDialog.open)) return;
       event.preventDefault();
       closeDialogue();
     });
     document.addEventListener("pointerdown", (event) => {
       if (!drawer.open) return;
       const goalDialog = $("goal-dialog");
-      if (goalDialog && goalDialog.open) return;
+      const approvalDialog = $("approval-dialog");
+      if ((goalDialog && goalDialog.open) || (approvalDialog && approvalDialog.open)) return;
       const target = event.target;
       if (!(target instanceof Node)) return;
       if (drawer.contains(target)) return;
@@ -669,6 +814,17 @@
         sendDialogueMessage();
       });
     }
+    const agentSelect = $("dialogue-agent");
+    if (agentSelect) {
+      agentSelect.addEventListener("change", () => {
+        try {
+          window.localStorage.setItem("factory-dialogue-agent", agentSelect.value);
+        } catch (_) {
+          // Storage can be disabled; the choice still applies to this page.
+        }
+        syncDialogueAgentUi();
+      });
+    }
     const input = $("dialogue-input");
     if (input) {
       input.addEventListener("input", autoGrowDialogueInput);
@@ -686,36 +842,8 @@
       });
     }
 
-    const thread = $("dialogue-thread");
-    if (thread) {
-      thread.addEventListener("click", (event) => {
-        const target = event.target instanceof Element ? event.target : null;
-        if (!target) return;
-        const step = target.closest("[data-agenda-step]");
-        if (step && state.dialogue) {
-          const agenda = Array.isArray(state.dialogue.agenda) ? state.dialogue.agenda : [];
-          if (agenda.length < 2) return;
-          const current = Math.max(
-            0,
-            agenda.findIndex((item) => item && item.id === state.dialogueAgendaId)
-          );
-          const nextIndex =
-            (current + Number(step.dataset.agendaStep || 0) + agenda.length) % agenda.length;
-          state.dialogueAgendaId = agenda[nextIndex].id;
-          renderDialogue(state.dialogue, { force: true, forceScroll: true });
-          return;
-        }
-        const stance = target.closest(".stance-btn[data-align]");
-        if (stance) {
-          alignDecision(stance.dataset.subject || "", stance.dataset.align || "");
-        }
-      });
-    }
-
     const editBtn = $("goal-edit-btn");
     if (editBtn) editBtn.addEventListener("click", openGoalDialog);
-    const moreBtn = $("goal-more-btn");
-    if (moreBtn) moreBtn.addEventListener("click", toggleGoalMore);
     const goalDialog = $("goal-dialog");
     const goalForm = $("goal-form");
     if (goalForm) goalForm.addEventListener("submit", saveGoal);
@@ -1410,6 +1538,7 @@
       ) {
         renderDialogue(s.dialogue, { forceScroll: false });
       }
+      if (s.approval) renderApprovals(s.approval);
     }
   }
 
@@ -1597,9 +1726,12 @@
     const board = JSON.parse(panel.dataset.initial);
     delete panel.dataset.initial;
     renderBoard(board);
-    if (board && !afterCursor) state.tab = "swarm";
+    const initialTab = document.querySelector(".hw-tab.is-active");
+    if (initialTab && initialTab.dataset.tab) state.tab = initialTab.dataset.tab;
+    if (board && !afterCursor && state.tab === "issues") state.tab = "swarm";
   }
   setupDialogue();
+  setupApprovals();
   applySimMode("after", false);
   syncAnimationToggle();
   syncAutoRefresh();

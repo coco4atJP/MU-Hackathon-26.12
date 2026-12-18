@@ -216,6 +216,12 @@ enum Action {
         /// Use Factory-Verified-User from a local OIDC proxy instead of Tailscale-User-Login.
         #[arg(long, requires = "proxy_host")]
         proxy_oidc: bool,
+        /// Operator-owned control directory. Enables explicit approval from the local dashboard.
+        #[arg(long, conflicts_with = "proxy_host")]
+        control: Option<PathBuf>,
+        /// Operator-owned JSON defining sub-agent bridges available to the local agent chat.
+        #[arg(long, conflicts_with = "proxy_host")]
+        agent_config: Option<PathBuf>,
     },
     FeedbackDemo {
         #[arg(long, default_value_t = 8790)]
@@ -359,11 +365,17 @@ fn run(cli: Cli) -> Result<Option<Value>> {
             proxy_host,
             proxy_user,
             proxy_oidc,
+            control,
+            agent_config,
         } => {
             let proxy = proxy_host
                 .as_deref()
                 .map(|host| (host, proxy_user.as_slice(), proxy_oidc));
-            http::dashboard(&cli.db, port, proxy)?;
+            let agents = agent_config
+                .as_deref()
+                .map(core::subagents::Registry::load)
+                .transpose()?;
+            http::dashboard(&cli.db, port, proxy, control.as_deref(), agents.as_ref())?;
             return Ok(None);
         }
         Action::FeedbackDemo { port, manifest } => {
