@@ -496,7 +496,7 @@ pub(super) fn evolve(c: &mut Connection, cfg: &Config) -> Result<Value> {
         if d == "engineering"
             && c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM cycle_jobs WHERE area||'/'||code=?
-            AND state IN ('running','waiting','committing','queued'))",
+            AND state IN ('running','waiting','committing','queued','retrying','suspended'))",
                 [k],
                 |r| r.get::<_, bool>(0),
             )?

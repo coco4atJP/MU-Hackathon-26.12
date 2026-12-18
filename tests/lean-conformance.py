@@ -54,11 +54,14 @@ def candidates():
         ".github/workflows/rust.yml", ".git/config", "src/../x", "/tmp/x",
         "src/core.rs", "src/core/model_worker.rs", "src/core/decision_remote.rs",
         "src/core/cycle/runtime.rs", "src/core/cycle/runtime/evolution.rs", "src/core/delivery.rs",
+        "src/core/delivery/audit.rs", "src/core/delivery/swarm.rs", "workers/grade_model.py",
+        "workers/resident_model.py", "workers/pi_harness.py", "scripts/harness-rsi.py",
+        "runtime/pi/harness-eval.json", "scripts/setup-factory.py",
         "workers/runtime_wasm.py", "workers/runtime_wasm.mjs", "workers/runtime_model.py",
         "workers/runtime_decision.py", "workers/runtime_pi.py", "workers/model_http.py",
         "workers/issue_decision_model.py", "workers/policy_wasm.py", "runtime/pi/package.json", "SWARM/RUNTIME.RS",
         "runtime-eval.json", "runtime-grants/" + DIGEST, "model_http.py", "src/.gitattributes",
-        "swarm/runti\u200bme.rs", "src/fix file.rs", "src/view.rs.", "a" * 257,
+        "swarm/runti\u200bme.rs", "SRC/CORE/DELIVERY/other.rs", "src/fix file.rs", "src/view.rs.", "a" * 257,
         "SWARM/POLICY.RS", "TOPOLOGY.JSON", "src/LEAn/proof.txt", "Cargo.toml",
     ):
         yield dict(ordinary, paths=[sensitive])

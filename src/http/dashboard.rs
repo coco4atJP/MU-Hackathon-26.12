@@ -487,7 +487,7 @@ fn render_kinetic_flow_svg(out: &mut String, s: &Value, replay: &Value, lan: boo
     <!-- Floating Product Bug Count Plate -->
     <rect x="577" y="143" width="128" height="46" rx="8" fill="#111316"/>
     <rect class="hit-outline" x="574" y="140" width="128" height="46" rx="8" fill="#ffffff" stroke="#111316" stroke-width="2.2"/>
-    <text x="638" y="158" text-anchor="middle" fill="#111316" font-size="10.5" font-weight="900">製品不具合 · 分類待ち</text>
+    <text x="638" y="158" text-anchor="middle" fill="#111316" font-size="10.5" font-weight="900">製品報告 · 分類保留</text>
     <text id="sub-triage" x="638" y="179" text-anchor="middle" fill="#00b368" font-size="18" font-weight="900" class="mono">{needs_triage}</text>
   </g>
 
@@ -795,7 +795,7 @@ fn render_right_rail(
     if lan {
         let _ = write!(
             out,
-            r#"<button type="button" class="hw-tab is-active" role="tab" aria-selected="true" data-tab="rsi"><span class="hw-tab-dot"></span><span>RSI差分</span><span class="hw-tab-count">{}</span></button>
+            r#"<button type="button" class="hw-tab is-active" role="tab" aria-selected="true" data-tab="rsi"><span class="hw-tab-dot"></span><span>合成リプレイ</span><span class="hw-tab-count">{}</span></button>
     <button type="button" class="hw-tab" role="tab" aria-selected="false" data-tab="laninfo"><span class="hw-tab-dot"></span><span>公開範囲</span></button>"#,
             eval_cases.len()
         );
@@ -804,12 +804,12 @@ fn render_right_rail(
             out,
             r#"<button type="button" class="hw-tab is-active" role="tab" aria-selected="true" data-tab="issues" aria-label="ローカル Issue"><span class="hw-tab-dot"></span><span>ISSUE</span><span class="hw-tab-count" id="issues-count">{}</span></button>
     <button type="button" class="hw-tab" role="tab" aria-selected="false" data-tab="swarm" aria-label="Swarm 掲示板と実行イベント"><span class="hw-tab-dot"></span><span>SWARM</span><span class="hw-tab-count" id="events-count">{}</span></button>
-    <button type="button" class="hw-tab" role="tab" aria-selected="false" data-tab="rsi" aria-label="RSI差分"><span class="hw-tab-dot"></span><span>RSI差分</span><span class="hw-tab-count">{}</span></button>"#,
+    <button type="button" class="hw-tab" role="tab" aria-selected="false" data-tab="rsi" aria-label="RSI差分"><span class="hw-tab-dot"></span><span>RSI差分</span><span class="hw-tab-count" id="rsi-count">{}</span></button>"#,
             issue_slice.len(),
             s["cycle_board"]["total"]
                 .as_u64()
                 .unwrap_or(event_slice.len() as u64),
-            eval_cases.len()
+            s["rsi_history"].as_array().map_or(0, Vec::len)
         );
     }
     out.push_str("</div>");
@@ -913,7 +913,7 @@ fn render_right_rail(
             out,
             r#"<section id="cycle-board" hidden data-initial="{}" aria-labelledby="board-title">
           <div class="board-head"><h2 id="board-title">Swarm 掲示板</h2><strong id="board-total"></strong></div>
-          <table aria-label="部署別の未完了作業"><thead><tr><th scope="col">部署</th><th scope="col">募集中</th><th scope="col">予約済</th><th scope="col">実行中</th><th scope="col">承認待</th></tr></thead>
+          <table aria-label="部署別の未完了作業"><thead><tr><th scope="col">部署</th><th scope="col">募集中</th><th scope="col">予約済</th><th scope="col">実行中</th><th scope="col">承認待</th><th scope="col">再接続</th><th scope="col">中断</th></tr></thead>
             <tbody id="board-counts"></tbody></table>
           <p id="board-approvals" hidden></p>
           <h3 id="board-active-heading">未完了の作業</h3><ul id="board-active"></ul>
@@ -964,8 +964,20 @@ fn render_right_rail(
         r#"<div class="inspector-pane{rsi_active}" data-pane="rsi"><div class="card-stack">"#
     );
     if !lan {
-        out.push_str(r#"<p class="lan-card">表示のみ。分類ルールの昇格・復元はローカルCLIの <code>promote --approve</code> / <code>rollback</code> で行います。</p>"#);
+        let _ = write!(
+            out,
+            r#"<section id="rsi-live" data-initial="{}">
+          <h2 class="rsi-heading">この工場の改善履歴 <small>最新8件</small></h2>
+          <ol id="rsi-changes"></ol>
+        </section>"#,
+            escape(&s["rsi_history"].to_string())
+        );
     }
+    let _ = write!(
+        out,
+        r#"<h2 class="rsi-heading synthetic">合成リプレイ <small>固定の評価例 {}件</small></h2>"#,
+        eval_cases.len()
+    );
     for (name, is_fixed, is_reg) in &eval_cases {
         let (cls, label, sub, fixed_attr) = if *is_fixed {
             (
@@ -1036,6 +1048,8 @@ fn render_cycle(out: &mut String, cycle: &Value) {
     let state = cycle["state"].as_str().unwrap_or("");
     let label = match state {
         "running" => "実行中",
+        "recovering" => "自動復旧中",
+        "attention" => "要確認",
         "idle" => "待機中",
         "paused" => "一時停止",
         "blocked" => "採用見送り",
@@ -1083,7 +1097,22 @@ fn render_cycle(out: &mut String, cycle: &Value) {
             r#"<div><dt>{title}</dt><dd data-cycle="{key}">{value}</dd></div>"#
         );
     }
-    out.push_str("</dl></section>");
+    out.push_str(r#"</dl><div id="cycle-recovery" role="status">"#);
+    for (key, label) in [
+        ("retrying", "自動再試行"),
+        ("suspended", "手動再開待ち"),
+        ("triage_pending", "分類保留"),
+        ("blocked_jobs", "保留"),
+        ("exhausted", "試行終了"),
+    ] {
+        let n = cycle[key].as_u64().unwrap_or_default();
+        let hidden = if n > 0 { "" } else { " hidden" };
+        let _ = write!(
+            out,
+            r#"<span{hidden}>{label} <b data-recovery="{key}">{n}</b></span>"#
+        );
+    }
+    out.push_str("</div></section>");
 }
 
 fn render(
@@ -1160,19 +1189,47 @@ fn render(
         if s["operator_intake"].as_bool() == Some(true) {
             out.push_str(
                 r#"<section id="operator-requests" aria-labelledby="request-heading">
-  <header><h2 id="request-heading">工場への作業依頼</h2><span>ローカル操作</span></header>
-  <p>登録済みの調査・修正ルートから選んで送ります。通常の判定・検証を通ります。</p>
-  <form id="operator-request-form">
-    <label for="operator-route">改善してほしい箇所</label>
-    <select required id="operator-route" disabled></select>
-    <label for="operator-note">手元用メモ（任意。作業エージェントや外部には渡りません）</label>
-    <textarea id="operator-note" maxlength="500" rows="2"></textarea>
-    <button class="orange-cta" id="operator-submit" type="submit" disabled>依頼を送る</button>
-  </form>
-  <p id="operator-feedback" role="status"></p>
-  <h3>最近の受付</h3>
-  <p id="operator-empty">読み込み中…</p>
-  <ol id="operator-receipts"></ol>
+  <div class="operator-line">
+    <div>
+      <h2 id="request-heading">工場への作業依頼</h2>
+      <p id="operator-latest">最近の受付を確認中…</p>
+    </div>
+    <button id="operator-open" class="orange-cta" type="button" aria-haspopup="dialog">依頼を作成・確認</button>
+  </div>
+  <dialog id="operator-panel" aria-labelledby="operator-title">
+    <header>
+      <div>
+        <h2 id="operator-title">作業を依頼する</h2>
+        <p id="operator-context"></p>
+      </div>
+      <button id="operator-close" type="button">閉じる</button>
+    </header>
+    <div class="operator-columns">
+      <form id="operator-request-form">
+        <label for="operator-route">改善してほしい箇所</label>
+        <select required id="operator-route" disabled></select>
+        <label for="operator-goal">希望する動作 <small>任意 · 各500文字まで</small></label>
+        <textarea id="operator-goal" maxlength="500" rows="3" placeholder="例　アプリを閉じてもノートごとの下書きを残す"></textarea>
+        <label for="operator-criteria">受け入れ条件 <small>任意</small></label>
+        <textarea id="operator-criteria" maxlength="500" rows="2" placeholder="例　2件のノートを開き直して、それぞれ保存前の本文が読める"></textarea>
+        <label id="operator-disclosure" hidden>
+          <input type="checkbox" id="operator-share">
+          希望する動作と受け入れ条件を、設定済みの作業・検証担当と接続先モデルに送ることに同意します。
+        </label>
+        <p class="operator-hint">秘密情報や個人情報は入力しないでください。作業範囲・テスト・承認ルールは変わりません。</p>
+        <label for="operator-note">手元用メモ <small>任意 · 作業担当には送信しません</small></label>
+        <textarea id="operator-note" maxlength="500" rows="2" placeholder="ローカルの受付履歴にのみ保存"></textarea>
+        <button class="orange-cta" id="operator-submit" type="submit" disabled>依頼を送る</button>
+        <p id="operator-feedback" role="status"></p>
+      </form>
+      <section class="operator-log" aria-labelledby="operator-history">
+        <h3 id="operator-history">最近の受付 <small>最新20件</small></h3>
+        <p id="operator-cycle" hidden></p>
+        <p id="operator-empty">読み込み中…</p>
+        <ol id="operator-receipts" tabindex="0" aria-label="依頼と進捗"></ol>
+      </section>
+    </div>
+  </dialog>
 </section>"#,
             );
         }
@@ -1192,6 +1249,7 @@ fn operator_requests(
     host: &str,
     intake: &core::cycle::intake::Intake,
 ) {
+    const MAX_REQUEST: usize = 8192;
     let failure = |reason| json!({"error": reason});
     let (status, result) = match *request.method() {
         Method::Get => match intake.status(path) {
@@ -1214,7 +1272,7 @@ fn operator_requests(
             let size_ok = unique_header(&request, "Content-Length")
                 .and_then(|value| value.parse::<usize>().ok())
                 .is_some_and(|size| {
-                    (1..=4096).contains(&size) && request.body_length() == Some(size)
+                    (1..=MAX_REQUEST).contains(&size) && request.body_length() == Some(size)
                 });
             let json_ok = unique_header(&request, "Content-Type").is_some_and(|value| {
                 value
@@ -1229,7 +1287,7 @@ fn operator_requests(
             } else if !json_ok {
                 (415, failure("content-type"))
             } else {
-                match core::read_json(request.as_reader(), 4096) {
+                match core::read_json(request.as_reader(), MAX_REQUEST as u64) {
                     Ok(input) => match intake.submit(path, input) {
                         Ok(Some(id)) => (202, json!({"id":id})),
                         Ok(None) => (422, failure("invalid-request")),
@@ -1365,6 +1423,48 @@ mod tests {
     }
 
     #[test]
+    fn adoption_log_is_bounded_sanitized_and_local_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let c = core::db(&path)?;
+        c.execute_batch("CREATE TABLE cycle_changes(at INTEGER,target TEXT,status TEXT,assessment TEXT, proposed TEXT);
+             INSERT INTO cycle_changes VALUES(1,'private-mark','allow','{}','private-mark');
+             INSERT INTO cycle_changes VALUES(2,'runtime','private-mark','{}','private-mark')")?;
+        assert_eq!(snapshot(&path, "")?["rsi_history"], json!([]));
+        for at in 3..=11 {
+            c.execute(
+                "INSERT INTO cycle_changes VALUES(?,'swarm','allow',?,'private-mark')",
+                rusqlite::params![
+                    at,
+                    json!({"fixed":2,"regressions":0,"raw":"private-mark"}).to_string()
+                ],
+            )?;
+        }
+        c.execute(
+            "INSERT INTO cycle_changes VALUES(12,'feedback','reverted',?,'private-mark')",
+            [json!({"fixed":"private-mark","regressions":-1}).to_string()],
+        )?;
+        let local = snapshot(&path, "")?;
+        let rows = local["rsi_history"].as_array().unwrap();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(
+            rows[0],
+            json!({"at":12,"target":"feedback","status":"reverted","fixed":null,"regressions":null})
+        );
+        assert_eq!(rows[1]["fixed"], 2);
+        assert!(!local.to_string().contains("private-mark"));
+        let replay = core::demo()?;
+        let html = render(&local, None, &replay, false, "");
+        assert!(html.contains(r#"id="rsi-count">8</span>"#));
+        assert!(html.contains("この工場の改善履歴") && html.contains("合成リプレイ"));
+        let lan = snapshot_for(&path, "", true)?;
+        assert!(lan.get("rsi_history").is_none());
+        let html = render(&lan, None, &replay, true, "");
+        assert!(!html.contains(r#"id="rsi-live""#) && html.contains("合成リプレイ"));
+        Ok(())
+    }
+
+    #[test]
     fn cycle_summary_is_filtered_optional_and_local_only() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("factory.sqlite");
@@ -1396,6 +1496,16 @@ mod tests {
         let proxy = snapshot_for(&path, "", true)?;
         assert!(proxy.get("cycle").is_none());
         assert!(!render(&proxy, None, &replay, true, "").contains("改善サイクル"));
+        for (state, label) in [("recovering", "自動復旧中"), ("attention", "要確認")] {
+            cycle["state"] = json!(state);
+            cycle["retrying"] = json!(3);
+            cycle["suspended"] = json!(1);
+            save(&cycle)?;
+            let shown = render(&snapshot()?, None, &replay, false, "");
+            assert!(shown.contains(label));
+            assert!(shown.contains(r#"data-recovery="retrying">3</b>"#));
+            assert!(shown.contains(r#"data-recovery="suspended">1</b>"#));
+        }
         cycle["state"] = json!("unrecognized");
         save(&cycle)?;
         assert!(snapshot()?.get("cycle").is_none());

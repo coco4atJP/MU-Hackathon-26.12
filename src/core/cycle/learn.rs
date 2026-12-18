@@ -32,6 +32,22 @@ struct SwarmCase {
 }
 
 pub(super) fn active(c: &Connection, target: &str, slot: &str, default: &str) -> Result<String> {
+    // A preference overrides an otherwise dynamic ranking. Its undo receipt
+    // keeps the former first member for audit, not as another override. This
+    // also restores the correct behavior of rollbacks on existing ledgers.
+    if target == "swarm" {
+        return Ok(c
+            .query_row(
+                "SELECT r.value FROM cycle_revisions r JOIN cycle_changes ch ON ch.digest=r.digest
+                 AND ch.target=r.target AND ch.slot=r.slot AND ch.status='allow'
+                 WHERE r.target='swarm' AND r.slot=? AND r.action='promote'
+                 ORDER BY r.version DESC LIMIT 1",
+                [slot],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| default.to_owned()));
+    }
     Ok(c.query_row(
         "SELECT value FROM cycle_revisions WHERE target=? AND slot=? ORDER BY version DESC LIMIT 1",
         [target, slot],
@@ -39,6 +55,29 @@ pub(super) fn active(c: &Connection, target: &str, slot: &str, default: &str) ->
     )
     .optional()?
     .unwrap_or_else(|| default.to_owned()))
+}
+
+// A successful delivery closes the incident even if the sensor never
+// sampled the healthy revision. Order by durable evidence ID rather than
+// timestamps: multiple polls or a process restart may share one second.
+// Match only this route and sensor. A new observation in the same transaction
+// rearms suppression until the next successful delivery or healthy sample.
+pub(super) fn delivered_since_finding(
+    c: &Connection,
+    area: &str,
+    code: &str,
+    probe: &str,
+) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT source='delivery' FROM cycle_evidence
+         WHERE area=? AND code=? AND (source='delivery'
+             OR (source='probe' AND json_extract(detail,'$.probe')=?))
+         ORDER BY id DESC LIMIT 1",
+        params![area, code, probe],
+        |r| r.get(0),
+    )
+    .optional()?
+    .unwrap_or(false))
 }
 
 impl Probe {
@@ -148,7 +187,7 @@ pub(super) fn explore(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
                 before
             }
             Ok(finding) => {
-                if finding && !before {
+                if finding && (!before || delivered_since_finding(&t, &p.area, &p.code, &p.id)?) {
                     let event = Event {
                         event_id: format!("probe-{}", uuid::Uuid::new_v4()),
                         source: "agent-tester".into(),
@@ -201,27 +240,47 @@ fn consider(
     c: &mut Connection,
     cfg: &Config,
     candidate: Candidate<'_>,
-    scores: impl FnOnce() -> Result<(u32, u32)>,
+    scores: impl FnOnce() -> Result<Option<(u32, u32)>>,
 ) -> Result<Option<Value>> {
     let digest = sha(&serde_json::to_vec(&candidate)?);
-    let prior: Option<String> = c
+    let prior: Option<(String, String, i64)> = c
         .query_row(
-            "SELECT status FROM cycle_changes WHERE digest=?",
+            "SELECT status,reason,at FROM cycle_changes WHERE digest=?",
             [&digest],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if let Some(state) = prior
-        && (state != "needs-approval" || !approval(cfg, &digest)?)
-    {
-        return Ok(None);
+    let mut pending = false;
+    if let Some((state, reason, at)) = prior {
+        if reason == "model-unavailable" && now().saturating_sub(at) < 5 {
+            return Ok(None);
+        }
+        match state.as_str() {
+            "needs-approval" if approval(cfg, &digest)? => pending = true,
+            // Re-evaluate the same proposal after an outage. Never reopen a
+            // veto, regression, withdrawn candidate, or reverted digest.
+            "blocked" if reason == "model-unavailable" => {}
+            _ => return Ok(None),
+        }
     }
-    let (fixed, regressions) = scores()?;
+    let comparison = scores()?;
+    let (fixed, regressions) = comparison.unwrap_or_default();
     let receipt = json!({"target":candidate.target,"digest":digest,"fixed":fixed,"regressions":regressions,"attempts":1,"paths":[format!("{}.json",candidate.target)]});
-    let decision = cfg.gate(&receipt)?;
-    if decision.status == "allow" {
-        ensure!(fixed > 0 && regressions == 0, "unsafe improvement verdict");
-    }
+    let (status, reason) = if comparison.is_none() {
+        // Cache a redundant schedule without manufacturing a monitor denial.
+        ("unchanged".to_owned(), "already-every-sweep".to_owned())
+    } else {
+        let decision = cfg.gate(&receipt)?;
+        if decision.status == "allow" {
+            ensure!(fixed > 0 && regressions == 0, "unsafe improvement verdict");
+        }
+        if pending && decision.reason == "model-unavailable" {
+            // An outage must not turn a human decision into an automatic retry.
+            ("needs-approval".into(), decision.reason)
+        } else {
+            (decision.status, decision.reason)
+        }
+    };
     ensure!(
         sha(&fs::read(cfg.control.join("eval.json"))?) == candidate.suite,
         "evaluation suite changed during comparison"
@@ -238,26 +297,42 @@ fn consider(
             candidate.proposed,
             candidate.evidence,
             receipt.to_string(),
-            decision.status,
-            decision.reason
+            status,
+            reason
         ],
     )?;
-    if decision.status == "allow" {
+    if status == "allow" {
         t.execute("INSERT INTO cycle_revisions(target,slot,value,digest,action,at) VALUES(?,?,?,?,'promote',?)",
             params![candidate.target,candidate.slot,candidate.proposed,digest,now()])?;
+    }
+    if matches!(status.as_str(), "allow" | "unchanged") {
         t.execute("UPDATE cycle_changes SET status='superseded' WHERE target=? AND slot=? AND status='needs-approval'",
             [candidate.target,candidate.slot])?;
     }
     cfg.refresh(&t)?;
     t.commit()?;
+    if comparison.is_none() {
+        return Ok(None);
+    }
     Ok(Some(
-        json!({"target":candidate.target,"slot":candidate.slot,"status":decision.status,"reason":decision.reason,"digest":digest,"fixed":fixed,"regressions":regressions}),
+        json!({"target":candidate.target,"slot":candidate.slot,"status":status,"reason":reason,"digest":digest,"fixed":fixed,"regressions":regressions}),
     ))
 }
 
 pub(super) fn approval(cfg: &Config, digest: &str) -> Result<bool> {
+    use std::io::{ErrorKind, Read};
+
     let file = cfg.control.join("approval");
-    Ok(file.try_exists()? && fs::read_to_string(file)?.trim() == digest)
+    let metadata = match file.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    if !metadata.is_file() || metadata.len() > 4096 {
+        return Ok(false);
+    }
+    let mut data = String::new();
+    fs::File::open(file)?.take(4097).read_to_string(&mut data)?;
+    Ok(data.len() <= 4096 && data.trim() == digest)
 }
 
 pub(super) fn improve(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
@@ -291,10 +366,17 @@ fn assess(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
     );
     let hash = sha(&data);
     let mut updates = vec![];
+    let mut rotation = Vec::new();
     for p in &cfg.probes {
-        if active(c, "feedback", &p.id, "shadow")? != "shadow" {
-            continue;
+        if active(c, "feedback", &p.id, "shadow")? == "shadow" {
+            rotation.push(p);
         }
+    }
+    let mut rotating = rotation.len();
+    for p in rotation {
+        // The last rotating probe already runs on every sweep. Still replay
+        // its negative controls so an always-positive detector remains visible.
+        let adds_coverage = rotating > 1;
         let event: Option<String> = c
             .query_row(
                 "SELECT event FROM cycle_sensors WHERE probe=? AND event IS NOT NULL",
@@ -313,7 +395,7 @@ fn assess(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
             "invalid feedback controls"
         );
         let current = p.current(c)?;
-        let candidate = Candidate {
+        let mut candidate = Candidate {
             target: "feedback",
             slot: &p.id,
             previous: "shadow",
@@ -328,6 +410,10 @@ fn assess(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
                 sha(&fs::read(&p.worker)?),
             ))?),
         };
+        if !adds_coverage {
+            // Keep digests of actionable proposals stable across upgrades.
+            candidate.contract = format!("every-sweep/{}", candidate.contract);
+        }
         if let Some(result) = consider(c, cfg, candidate, || {
             let (mut fixed, mut regressions) = (0, 0);
             for case in tests {
@@ -342,8 +428,16 @@ fn assess(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
                     }
                 }
             }
-            Ok((fixed, regressions))
+            // A failed control is still a real rejection, even when the
+            // requested schedule itself would have no effect.
+            if !adds_coverage && fixed > 0 && regressions == 0 {
+                return Ok(None);
+            }
+            Ok(Some((fixed, regressions)))
         })? {
+            if result["status"] == "allow" {
+                rotating -= 1;
+            }
             updates.push(result);
         }
     }
@@ -360,6 +454,8 @@ fn assess(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
             "SELECT j.job,a.persona FROM cycle_jobs j JOIN cycle_attempts a ON a.job=j.job
              WHERE j.area=? AND j.code=? AND j.state='merged' AND a.outcome='merged' AND a.n>1
              AND EXISTS(SELECT 1 FROM cycle_attempts b WHERE b.job=j.job AND b.persona=? AND b.outcome IN ('test-failed','review-rejected'))
+             AND NOT EXISTS(SELECT 1 FROM cycle_changes ch WHERE ch.target='swarm'
+                 AND ch.evidence=j.job AND ch.status='reverted')
              ORDER BY j.rowid DESC LIMIT 1",params![route.area,route.code,previous],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         let Some((job, persona)) = success else {
             continue;
@@ -400,7 +496,7 @@ fn assess(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
                     _ => {}
                 }
             }
-            Ok((fixed, regressions))
+            Ok(Some((fixed, regressions)))
         })? {
             updates.push(result);
         }
@@ -600,7 +696,7 @@ fn design(
                         regressions += 1
                     }
                 }
-                Ok((fixed, regressions))
+                Ok(Some((fixed, regressions)))
             })? {
                 return Ok(Some(decision));
             }

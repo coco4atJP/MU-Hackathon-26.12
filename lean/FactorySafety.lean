@@ -60,6 +60,9 @@ def authorityFiles := [
   "src/core/governance.rs", "src/core/cycle/authority.rs", "lean/FactorySafety.lean",
   "src/core.rs", "src/core/model_worker.rs", "src/core/decision_remote.rs",
   "src/core/cycle/runtime.rs", "src/core/cycle/runtime/evolution.rs", "src/core/delivery.rs",
+  "src/core/delivery/audit.rs", "src/core/delivery/swarm.rs", "workers/grade_model.py",
+  "workers/resident_model.py", "workers/pi_harness.py", "scripts/harness-rsi.py",
+  "runtime/pi/harness-eval.json", "scripts/setup-factory.py",
   "workers/runtime_wasm.py", "workers/runtime_wasm.mjs", "workers/runtime_model.py",
   "workers/runtime_decision.py", "workers/runtime_pi.py", "workers/model_http.py",
   "workers/issue_decision_model.py", "workers/audit_model.py", "workers/monitor_decision_model.py",
@@ -71,6 +74,7 @@ def selfFiles := ["swarm/policy.rs", "swarm/runtime.rs", "feedback.json", "swarm
 def productFile (path : String) : Bool :=
   let name := path.toLower
   !(authorityFiles.contains path || name == "runtime/pi" || name.startsWith "runtime/pi/" ||
+    name.startsWith "src/core/delivery/" ||
     selfFiles.contains path || selfFiles.contains name ||
     256 < path.length || path.any (fun c => !(c.isAlphanum || "._-/".contains c)) ||
     (name.splitOn "/").any (fun part =>
@@ -324,9 +328,56 @@ theorem issuesLease (w : Watch) : w.now < deadline w ↔ Healthy w := by
   · rename_i denied
     simp [denied]
 
+-- Severity ranks 0..3 denote low, medium, high, critical. Missing replies
+-- are distinct from an explicit abstention. The offline mode is selected
+-- by the operator before any call, never by a transport error.
+inductive GradeReply where
+  | offline | unavailable | unknown | known (rank : Nat)
+
+def useFallback (first : GradeReply) (configured : Bool) : Bool :=
+  match first with
+  | .unknown => configured
+  | _ => false
+
+theorem fallbackOnlyOnUnknown (first : GradeReply) (configured : Bool) :
+    useFallback first configured = true ↔ first = .unknown ∧ configured = true := by
+  cases first <;> simp [useFallback]
+
+def gradeResult (floor : Nat) (first : GradeReply) (second : Option Nat) : Option Nat :=
+  match first with
+  | .offline => some floor
+  | .unavailable => none
+  | .unknown => second.map (max floor)
+  | .known n => some (max floor n)
+
+theorem gradeFloor (floor n : Nat) (first : GradeReply) (second : Option Nat)
+    (ok : gradeResult floor first second = some n) : floor ≤ n := by
+  cases first <;> cases second <;> simp [gradeResult] at ok <;> omega
+
+def gradeAllows (result : Option Nat) (boundApproval monitorAllows : Bool) : Bool :=
+  match result with
+  | some rank => monitorAllows && (rank < 2 || boundApproval)
+  | none => false
+
+theorem gradeAuthority (result : Option Nat) (approved permits : Bool)
+    (ok : gradeAllows result approved permits = true) :
+    permits = true ∧ ∃ n, result = some n ∧ (n ≥ 2 → approved = true) := by
+  cases result with
+  | none => simp [gradeAllows] at ok
+  | some n =>
+    simp [gradeAllows] at ok
+    refine ⟨ok.1, n, rfl, ?_⟩
+    intro high
+    exact ok.2.resolve_left (by omega)
+
+theorem outageStops (floor : Nat) (second : Option Nat) (approved permits : Bool) :
+    gradeAllows (gradeResult floor .unavailable second) approved permits = false := by
+  rfl
+
 -- Reject accidental admissions and extra axioms, including those hidden in helpers.
 run_cmd do
-  for name in [``admission, ``safeHistory, ``stableAuthority, ``issuesLease, ``modelCannotGrant] do
+  for name in [``admission, ``safeHistory, ``stableAuthority, ``issuesLease, ``modelCannotGrant,
+               ``fallbackOnlyOnUnknown, ``gradeFloor, ``gradeAuthority, ``outageStops] do
     for dependency in ← Lean.collectAxioms name do
       unless [``propext, ``Quot.sound].contains dependency do
         throwError "Unexpected axiom {dependency} in {name}"

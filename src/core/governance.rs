@@ -182,7 +182,10 @@ pub fn product_path(path: &str) -> bool {
 /// Product owners add nonstandard paths in their protected configuration.
 pub fn control_path(path: &str) -> bool {
     let lowercase = path.to_ascii_lowercase();
-    if lowercase == "runtime/pi" || lowercase.starts_with("runtime/pi/") {
+    if lowercase == "runtime/pi"
+        || lowercase.starts_with("runtime/pi/")
+        || lowercase.starts_with("src/core/delivery/")
+    {
         return true;
     }
     lowercase.split('/').any(|part| {

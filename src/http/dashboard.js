@@ -504,11 +504,12 @@
     if (!board) return;
 
     const departments = { engineering: "開発", testing: "テスト", feedback: "フィードバック" };
-    const states = { open: "募集中", claimed: "予約済", running: "実行中", waiting: "承認待ち" };
+    const states = { open: "募集中", claimed: "予約済", running: "実行中", waiting: "承認待ち",
+      retrying: "再接続待ち", suspended: "手動再開待ち" };
     const actions = {
       posted: "掲載", claimed: "予約", released: "予約解除", expired: "期限切れ",
       started: "開始", waiting: "承認待ち", finished: "終了", ineligible: "担当変更",
-      withdrawn: "取下げ", handoff: "引き継ぎ",
+      withdrawn: "取下げ", handoff: "引き継ぎ", retrying: "再接続待ち", suspended: "中断", resumed: "再開",
     };
     const make = (tag, text) => {
       const el = document.createElement(tag);
@@ -516,7 +517,7 @@
       return el;
     };
     const counts = $("board-counts");
-    const totals = { open: 0, claimed: 0, running: 0, waiting: 0 };
+    const totals = { open: 0, claimed: 0, running: 0, waiting: 0, retrying: 0, suspended: 0 };
     counts.replaceChildren();
     for (const [dept, label] of Object.entries(departments)) {
       const row = document.createElement("tr");
@@ -524,7 +525,7 @@
       name.scope = "row";
       row.append(name);
       for (const status of Object.keys(states)) {
-        const n = board.departments[dept][status];
+        const n = board.departments[dept][status] || 0;
         const cell = make("td", n);
         cell.dataset.state = status;
         if (n) cell.className = "has-work";
@@ -587,11 +588,35 @@
       : "掲示板の更新待ち";
   }
 
+  function renderRsiHistory(history) {
+    const list = $("rsi-changes");
+    if (!list || isLan) return;
+    const targets = { feedback: "探索方法", swarm: "担当選択", topology: "部署構成", factory: "採点関数", runtime: "実行基盤" };
+    const decisions = { allow: "採用", blocked: "見送り", "needs-approval": "承認待ち", superseded: "差し替え", reverted: "撤回" };
+    const rows = Array.isArray(history) ? history : [];
+    $("rsi-count").textContent = String(rows.length);
+    list.replaceChildren(...rows.map(item => {
+      const row = document.createElement("li");
+      const title = document.createElement("strong");
+      title.textContent = targets[item.target] || "改善案";
+      const badge = document.createElement("span");
+      badge.dataset.decision = item.status;
+      badge.textContent = decisions[item.status] || "未判定";
+      const note = document.createElement("small");
+      note.textContent = "改善 " + (item.fixed ?? "—") + "件 · 回帰 " + (item.regressions ?? "—") +
+        "件　" + formatUtcFull(item.at);
+      row.append(title, badge, note);
+      return row;
+    }));
+    if (!rows.length) list.textContent = "この工場で評価した改善案はまだありません。";
+  }
+
   function renderCycle(cycle) {
     const strip = $("cycle-status");
     if (!strip) return;
     const labels = {
       running: "実行中", idle: "待機中", paused: "一時停止", blocked: "採用見送り", error: "エラー",
+      recovering: "自動復旧中", attention: "要確認",
     };
     if (!cycle || !Object.hasOwn(labels, cycle.state)) {
       strip.hidden = true;
@@ -604,6 +629,11 @@
     $("cycle-permit").textContent = cycle.permitted == null ? "記録なし" : cycle.permitted ? "許可" : "停止";
     for (const field of strip.querySelectorAll("[data-cycle]")) {
       field.textContent = String(cycle[field.dataset.cycle] ?? "—");
+    }
+    for (const field of strip.querySelectorAll("[data-recovery]")) {
+      const n = cycle[field.dataset.recovery] || 0;
+      field.textContent = String(n);
+      field.parentElement.hidden = !n;
     }
     strip.hidden = false;
   }
@@ -687,6 +717,7 @@
 
     if (!isLan) {
       renderCycle(s.cycle);
+      renderRsiHistory(s.rsi_history);
       updateIntakeManifold(s.feedback_ports);
       updateBeltCapsules(s.issue_items);
       renderIssues(s.issue_items);
@@ -705,8 +736,63 @@
   let intakeReady = false;
   let intakeRoutes = null;
 
+  const receiptLabels = {
+    received: "受付済み", triage: "仕分け・確認待ち", queued: "再試行待ち", manual: "担当の取得待ち",
+    running: "実行中", committing: "統合中", waiting: "承認待ち",
+    merged: "統合済み（本番未反映）", superseded: "差し替え待ち",
+    exhausted: "試行終了", blocked: "保留", unreproduced: "再現せず",
+    retrying: "接続障害・再試行待ち", suspended: "接続障害・手動再開待ち",
+  };
+  let intakeSerial = 0;
+  let lastReceiptData;
+  function renderReceipts(items) {
+    const log = $("operator-receipts");
+    const serialized = JSON.stringify(items);
+    if (serialized === lastReceiptData) return;
+    lastReceiptData = serialized;
+    const open = new Set([...log.querySelectorAll("details[open]")].map(el => el.dataset.id));
+    const make = (tag, text) => {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      return el;
+    };
+    log.replaceChildren(...items.map(item => {
+      const li = document.createElement("li");
+      li.dataset.state = item.state;
+      const route = item.area + " / " + item.code;
+      const label = receiptLabels[item.state] || "処理終了";
+      li.append(make("strong", label), make("time", formatUtcShort(item.submitted_at)),
+        make("p", route + (item.attempts ? " · 試行 " + item.attempts : "")));
+      if (item.desired_behavior) li.append(make("p", item.desired_behavior));
+      if (item.seat_count) {
+        const selection = item.selected_seat ? "検証通過　" + item.selected_seat : "通過案なし";
+        li.append(make("p", "並列提案 " + item.seat_count + "席 · " + selection));
+      }
+      if (item.grade && item.grade_source) {
+        const risk = { low: "低", medium: "中", high: "高", critical: "重大", unknown: "判断保留" };
+        const source = { offline: "ローカル基準", decision: "Decision Model", fallback: "Decision Model → 監査LLM" };
+        li.append(make("p", "変更リスク　" + risk[item.grade] + " · " + source[item.grade_source]));
+      }
+      if (item.state === "suspended") {
+        li.append(make("p", "接続を復旧後、管理者が cycle-status の retry_token を制御ディレクトリの retry に書き込むと再開します。"));
+      } else if (item.state === "retrying" && item.retry_after_polls) {
+        li.append(make("p", "再試行までの巡回数　" + item.retry_after_polls));
+      }
+      const details = document.createElement("details");
+      details.dataset.id = item.id;
+      details.open = open.has(item.id);
+      details.append(make("summary", "受付の詳細"), make("code", item.id));
+      if (item.job) details.append(make("p", "ジョブ " + item.job.slice(0, 12)));
+      if (item.acceptance_criteria) details.append(make("p", "受け入れ条件　" + item.acceptance_criteria));
+      if (item.note) details.append(make("p", "手元用メモ　" + item.note));
+      li.append(details);
+      return li;
+    }));
+  }
+
   async function refreshOperatorRequests() {
     if (!requestForm) return;
+    const serial = ++intakeSerial;
     const route = $("operator-route");
     const submit = $("operator-submit");
     const empty = $("operator-empty");
@@ -714,7 +800,8 @@
       const response = await fetch("/api/operator-requests", { cache: "no-store" });
       if (!response.ok) throw new Error("request history unavailable");
       const snapshot = await response.json();
-      const signature = JSON.stringify(snapshot.routes);
+      if (serial !== intakeSerial) return;
+      const signature = JSON.stringify([snapshot.product, snapshot.routes]);
       if (signature !== intakeRoutes) {
         intakeRoutes = signature;
         const placeholder = new Option("ルートを選ぶ", "", true, true);
@@ -723,88 +810,112 @@
           ([area, code]) => new Option(area + " / " + code, area + "/" + code)
         ));
       }
+      $("operator-context").textContent = [
+        snapshot.product, snapshot.triage_configured ? "分類モデル設定あり" : "標準の分類",
+        snapshot.manual_claims ? "手動で担当を取得" : "自動で担当を選択"
+      ].join(" · ");
+      const cycleNotice = $("operator-cycle");
+      cycleNotice.hidden = !snapshot.ready || (snapshot.last_cycle && Date.now() / 1000 - snapshot.last_cycle <= 30);
+      cycleNotice.textContent = snapshot.last_cycle
+        ? "巡回の最終記録は " + formatUtcFull(snapshot.last_cycle) + " です。長く更新されない場合は cycle を確認してください。"
+        : "工場の初回巡回を待っています。受付後に cycle を起動してください。";
       intakeReady = snapshot.ready && snapshot.routes.length > 0;
       empty.textContent = !snapshot.ready
-        ? "同じデータベースで cycle を起動してください。"
+        ? "同じデータベースと製品で cycle を起動してください。"
         : !snapshot.routes.length ? "この設定に作業ルートがありません。"
         : snapshot.items.length ? "" : "依頼はまだありません。";
-      const labels = {
-        received: "受付済み", triage: "仕分け・確認待ち", queued: "再試行待ち",
-        running: "実行中", committing: "統合中", waiting: "承認待ち",
-        merged: "統合済み（本番未反映）", superseded: "差し替え待ち",
-        exhausted: "試行終了", blocked: "保留", unreproduced: "再現せず"
-      };
-      $("operator-receipts").replaceChildren(...snapshot.items.map(item => {
-        const li = document.createElement("li");
-        const badge = document.createElement("strong");
-        badge.textContent = labels[item.state] || "処理終了";
-        const id = document.createElement("code");
-        id.textContent = item.id;
-        const description = document.createElement("span");
-        description.textContent = item.area + " / " + item.code +
-          (item.attempts ? " · 試行 " + item.attempts : "");
-        li.append(badge, id, description);
-        if (item.note) {
-          const note = document.createElement("p");
-          note.textContent = item.note;
-          li.append(note);
-        }
-        return li;
-      }));
+      const latest = snapshot.items[0];
+      $("operator-latest").textContent = latest
+        ? [latest.area + " / " + latest.code, receiptLabels[latest.state] || "処理終了"].join(" · ")
+        : empty.textContent;
+      renderReceipts(snapshot.items);
     } catch (_) {
+      if (serial !== intakeSerial) return;
       intakeReady = false;
-      empty.textContent = "受付の更新に失敗しました。";
+      $("operator-latest").textContent = empty.textContent = "受付の更新に失敗しました。";
     } finally {
       route.disabled = !intakeReady || requestBusy;
       submit.disabled = !intakeReady || requestBusy;
     }
   }
 
-  requestForm?.addEventListener("submit", async (event) => {
-    event.preventDefault();
+  if (requestForm) {
+    const panel = $("operator-panel");
     const route = $("operator-route");
     const submit = $("operator-submit");
     const feedback = $("operator-feedback");
     const note = $("operator-note");
-    if (requestBusy || !intakeReady || !route.value) return;
-    const [area, code] = route.value.split("/");
-    const value = note.value;
-    if (!requestPending || requestPending.area !== area ||
-        requestPending.code !== code || requestPending.note !== value) {
-      requestPending = { id: crypto.randomUUID().replaceAll("-", ""), area, code, note: value };
-    }
-    requestBusy = true;
-    submit.disabled = true;
-    route.disabled = true;
-    note.disabled = true;
-    feedback.textContent = "送信中…";
-    try {
-      const response = await fetch("/api/operator-requests", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Factory-Request": "1" },
-        body: JSON.stringify(requestPending),
-      });
-      if (!response.ok) {
-        feedback.textContent = response.status === 422
-          ? "この依頼は登録できませんでした。作業ルートを確認してください。"
-          : "受付を確認できませんでした。同じ内容で再送できます。";
-        return;
+    const goal = $("operator-goal");
+    const criteria = $("operator-criteria");
+    const share = $("operator-share");
+
+    $("operator-open").addEventListener("click", () => {
+      panel.showModal();
+      void refreshOperatorRequests();
+    });
+    $("operator-close").addEventListener("click", () => panel.close());
+    const disclosure = () => {
+      const publicText = !!(goal.value.trim() || criteria.value.trim());
+      $("operator-disclosure").hidden = !publicText;
+      share.required = publicText;
+      if (!publicText) share.checked = false;
+      goal.setCustomValidity(publicText && !goal.value.trim() ? "希望する動作を入力してください。" : "");
+    };
+    requestForm.addEventListener("input", event => {
+      feedback.textContent = "";
+      if ([route, goal, criteria].includes(event.target)) {
+        share.checked = false;
+        disclosure();
       }
-      const { id } = await response.json();
-      feedback.textContent = "受け付けました。受付番号 " + id;
-      note.value = "";
-      route.value = "";
-      requestPending = null;
-      await refreshOperatorRequests();
-    } catch (_) {
-      feedback.textContent = "受付を確認できませんでした。同じ内容で再送できます。";
-    } finally {
-      requestBusy = false;
-      submit.disabled = !intakeReady;
-      route.disabled = !intakeReady;
-      note.disabled = false;
-    }
-  });
+    });
+    disclosure();
+
+    requestForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (requestBusy || !intakeReady || !route.value) return;
+      const [area, code] = route.value.split("/");
+      const data = {
+        area, code, note: note.value.trim(),
+        desired_behavior: goal.value.trim(), acceptance_criteria: criteria.value.trim(),
+        share_with_workers: share.checked,
+      };
+      const signature = JSON.stringify(data);
+      if (requestPending?.signature !== signature) {
+        requestPending = { signature, id: crypto.randomUUID().replaceAll("-", "") };
+      }
+      requestBusy = true;
+      const fields = [submit, route, note, goal, criteria, share];
+      for (const field of fields) field.disabled = true;
+      feedback.textContent = "送信中…";
+      try {
+        const response = await fetch("/api/operator-requests", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Factory-Request": "1" },
+          body: JSON.stringify({ ...data, id: requestPending.id }),
+        });
+        if (!response.ok) {
+          feedback.textContent = response.status === 422
+            ? "登録できません。ルート・入力内容と同じ作業の未処理依頼（希望付きは5件まで）をご確認ください。"
+            : "受付を確認できませんでした。同じ内容で再送できます。";
+          return;
+        }
+        const { id } = await response.json();
+        feedback.textContent = "受け付けました。受付番号 " + id;
+        requestForm.reset();
+        disclosure();
+        requestPending = null;
+        $("operator-receipts").scrollTop = 0;
+        await refreshOperatorRequests();
+      } catch (_) {
+        feedback.textContent = "受付を確認できませんでした。同じ内容で再送できます。";
+      } finally {
+        requestBusy = false;
+        for (const field of fields) field.disabled = false;
+        submit.disabled = !intakeReady;
+        route.disabled = !intakeReady;
+      }
+    });
+  }
 
   async function refreshNow(fromClick = false) {
     if (state.loading) return;
@@ -977,6 +1088,11 @@
       state.autoRefresh = !state.autoRefresh;
       syncAutoRefresh();
     });
+  }
+  const historyPanel = $("rsi-live");
+  if (!isLan && historyPanel) {
+    renderRsiHistory(JSON.parse(historyPanel.dataset.initial));
+    delete historyPanel.dataset.initial;
   }
   const panel = $("cycle-board");
   if (!isLan && panel) {

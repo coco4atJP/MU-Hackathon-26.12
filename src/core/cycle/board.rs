@@ -39,7 +39,7 @@ fn log(c: &Connection, ticket: &str, event: &str, detail: &Value) -> Result<()> 
 }
 
 pub(super) fn status(c: &Connection) -> Result<Value> {
-    let mut view = json!({"tickets":[],"events":[],"open":0,"claimed":0,"running":0,"waiting":0});
+    let mut view = json!({"tickets":[],"events":[],"open":0,"claimed":0,"running":0,"waiting":0,"retrying":0,"suspended":0});
     if !c.table_exists(None, "cycle_board")? {
         return Ok(view);
     }
@@ -49,7 +49,7 @@ pub(super) fn status(c: &Connection) -> Result<Value> {
          'area',area,'code',code,'job',job,'attempt',attempt,'priority',priority,
          'eligible',json(eligible),'state',state,'owner',owner,'expires_at',expires_at,
          'created_at',created_at,'updated_at',updated_at)
-         FROM cycle_board ORDER BY state IN ('open','claimed','running','waiting') DESC,
+         FROM cycle_board ORDER BY state IN ('open','claimed','running','waiting','retrying','suspended') DESC,
          updated_at DESC,rowid DESC LIMIT 128",
     )?;
     let mut current = vec![];
@@ -239,14 +239,12 @@ pub(super) fn start(
     id: &str,
     who: &str,
     reserved: bool,
-    approval: bool,
+    job_state: &str,
 ) -> Result<bool> {
-    let expected = if approval {
-        "waiting"
-    } else if reserved {
-        "claimed"
-    } else {
-        "open"
+    let expected = match job_state {
+        "waiting" | "retrying" | "suspended" => job_state,
+        _ if reserved => "claimed",
+        _ => "open",
     };
     let n = c.execute(
         "UPDATE cycle_board SET state='running',owner=?1,updated_at=?2,expires_at=NULL
@@ -260,18 +258,26 @@ pub(super) fn start(
             c,
             id,
             "started",
-            &json!({"reserved":reserved,"approval":approval}),
+            &json!({"reserved":reserved,"approval":expected == "waiting"}),
         )?;
     }
     Ok(n == 1)
 }
 
 pub(super) fn finish(c: &Connection, id: &str, waiting: bool, detail: &Value) -> Result<()> {
+    settle(c, id, if waiting { "waiting" } else { "done" }, detail)
+}
+
+pub(super) fn settle(c: &Connection, id: &str, state: &str, detail: &Value) -> Result<()> {
+    let (state, event) = match state {
+        "waiting" | "retrying" | "suspended" => (state, state),
+        _ => ("done", "finished"),
+    };
     c.execute(
         "UPDATE cycle_board SET state=?,expires_at=NULL,updated_at=? WHERE ticket=?",
-        params![if waiting { "waiting" } else { "done" }, now(), id],
+        params![state, now(), id],
     )?;
-    log(c, id, if waiting { "waiting" } else { "finished" }, detail)
+    log(c, id, event, detail)
 }
 
 /// A recurring department task occupies one slot. A new sweep can recover

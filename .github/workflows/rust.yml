@@ -18,7 +18,7 @@ jobs:
   checks:
     name: checks (ubuntu-24.04)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps: &rust-ci-steps
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -33,6 +33,15 @@ jobs:
         run: cargo build --locked
       - name: Test
         run: cargo test --locked
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install locked browser and Pi test dependencies
+        run: |
+          npm ci --prefix tester --ignore-scripts --no-audit --no-fund
+          tester/node_modules/.bin/playwright install chromium --only-shell
+          npm ci --prefix runtime/pi --omit=dev --ignore-scripts --no-audit --no-fund
+          echo "FACTORY_TEST_PI=$PWD/runtime/pi/node_modules/.bin/pi" >> "$GITHUB_ENV"
       - name: Test browser adapters
         run: node --test tests/*.test.mjs
       - name: Verify unattended staging and restart
@@ -59,6 +68,14 @@ jobs:
           python3 tests/cycle-models-smoke.py
           python3 tests/cycle-service-smoke.py
           python3 examples/closed-loop/demo.py
+      - name: Verify supervised delivery, recovery and Pi harness rollback
+        run: |
+          python3 tests/grades-smoke.py
+          python3 tests/recurrence-smoke.py
+          python3 tests/cycle-outage-smoke.py
+          python3 tests/resident-swarm-smoke.py
+          python3 tests/setup-smoke.py
+          python3 tests/harness-rsi-smoke.py
       - name: Check board claims, reorganization and independent audit
         run: |
           python3 tests/board-smoke.py
@@ -87,5 +104,5 @@ jobs:
     # Keep the existing check name and full macOS coverage on main and manual runs.
     if: github.event_name != 'pull_request'
     runs-on: macos-15
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps: *rust-ci-steps

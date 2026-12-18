@@ -21,9 +21,17 @@ struct Job<'a> {
 }
 
 fn synchronized(c: &Connection, classifier: &str) -> Result<bool> {
-    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM inbox_cursor WHERE id=1 AND classifier=?
-        AND event_count=(SELECT COUNT(*) FROM events) AND policy=(SELECT policy FROM config WHERE slot=1))",
-        [classifier],|row|row.get(0))?)
+    // Both projections cover the same atomic snapshot. In a partial one,
+    // failed product classifications are explicitly held at needs-triage.
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM (
+            SELECT event_count,policy,classifier FROM inbox_cursor
+            UNION ALL SELECT event_count,policy,classifier FROM inbox_partial_cursor
+         ) WHERE classifier=? AND event_count=(SELECT COUNT(*) FROM events)
+           AND policy=(SELECT policy FROM config WHERE slot=1))",
+        [classifier],
+        |row| row.get(0),
+    )?)
 }
 
 // The producer is append-only. Unrelated signals may arrive while tests
@@ -41,6 +49,85 @@ fn inputs(c: &Connection, r: &Route) -> Result<(String, i64)> {
         }
     }
     Ok((policy.id().into(), count))
+}
+
+// A transport error reserves the current attempt and its owner. Keeping the
+// attempt row (rather than deleting and recreating it across polls) also keeps
+// the counters seen by the auditor monotonic.
+fn reserved(state: &str) -> bool {
+    matches!(state, "waiting" | "retrying" | "suspended")
+}
+
+fn resume_allowed(cfg: &Config, receipt: &Value) -> Result<bool> {
+    let path = cfg.control.join("retry");
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || meta.len() > 128 {
+        return Ok(false);
+    }
+    let value = fs::read_to_string(path)?;
+    Ok(value.trim().len() == 64 && receipt["retry_token"] == value.trim())
+}
+
+// Persist delays in controller polls. The CLI runs one poll per --once;
+// service mode sleeps for its poll interval. A retry token never grants a merge.
+fn retry_due(c: &Connection, id: &str, receipt: &Value) -> Result<bool> {
+    let left = receipt["retry_after_polls"]
+        .as_u64()
+        .context("missing retry delay")?;
+    if left == 0 {
+        return Ok(true);
+    }
+    c.execute(
+        "UPDATE cycle_jobs SET receipt=json_set(receipt,'$.retry_after_polls',?) WHERE job=?",
+        params![left - 1, id],
+    )?;
+    Ok(false)
+}
+
+// A failed pre-authorization replay has no new assessment. Preserve the last
+// verified candidate and its attribution, never its authority to merge.
+fn unavailable(j: &Job<'_>, reason: &str) -> Value {
+    let mut receipt = j.receipt.clone();
+    receipt["status"] = json!("blocked");
+    receipt["reason"] = json!(reason);
+    receipt
+}
+
+fn defer(j: &Job<'_>, result: &mut Value, receipt: &mut Value) {
+    // A manual resume starts a new window. A controller crash mid-retry
+    // counts against the same window as the original adapter outage.
+    let count = j.receipt["retry_count"]
+        .as_u64()
+        .filter(|&n| n < 5)
+        .unwrap_or(0)
+        + 1;
+    if let Some(obj) = receipt.as_object_mut() {
+        obj.remove("retry_token");
+        obj.remove("retry_after_polls");
+    }
+    if receipt["input"].is_null() {
+        receipt["input"] = json!(j.input);
+    }
+    receipt["retry_count"] = json!(count);
+    if j.state == "waiting"
+        || j.receipt["status"] == "needs-approval"
+        || j.receipt["approval_required"] == true
+    {
+        receipt["approval_required"] = json!(true);
+    }
+    result["feedback"] = json!({"code":receipt["reason"]});
+    if count >= 5 {
+        result["state"] = json!("suspended");
+        // Unique per suspension. A stale operator marker cannot reset the
+        // circuit breaker a second time.
+        receipt["retry_token"] = json!(sha(uuid::Uuid::new_v4().as_bytes()));
+    } else {
+        result["state"] = json!("retrying");
+        receipt["retry_after_polls"] = json!((1u64 << (count - 1)) - 1);
+    }
 }
 
 fn publish<'a>(
@@ -108,7 +195,7 @@ fn publish<'a>(
             sha(&serde_json::to_vec(&(&cfg.product, r.key(), &ids))?)
         };
         // Preserve the existing budget even when observations arrive during a retry.
-        let active:Option<String>=c.query_row("SELECT job FROM cycle_jobs WHERE area=? AND code=? AND state IN ('running','committing','queued','waiting') ORDER BY rowid LIMIT 1",
+        let active:Option<String>=c.query_row("SELECT job FROM cycle_jobs WHERE area=? AND code=? AND state IN ('running','committing','queued','waiting','retrying','suspended') ORDER BY rowid LIMIT 1",
             [&r.area,&r.code],|row|row.get(0)).optional()?;
         let id = active.unwrap_or(key);
         let (state, attempts, previous, receipt): (String, usize, String, Option<String>) = c
@@ -124,7 +211,7 @@ fn publish<'a>(
         // A later report can keep the same issue kind and route. Retire the
         // prior approval instead of consuming it for the newly grouped job.
         if fresh
-            && state == "waiting"
+            && reserved(&state)
             && let Some(original) = receipt.get("input")
             && original != &json!(inputs(c, r)?)
         {
@@ -153,6 +240,8 @@ fn publish<'a>(
             {
                 1
             }
+            "retrying" if retry_due(c, &id, &receipt)? => 1,
+            "suspended" if resume_allowed(cfg, &receipt)? => 1,
             "queued" => 2,
             "new" if urgent => 3,
             "new" => 4,
@@ -185,7 +274,9 @@ fn publish<'a>(
                 // A changed team may not claim an in-flight approval.
                 continue;
             }
-            board::pending(c, cfg, r, &id, attempts, &original)?;
+            if state == "waiting" {
+                board::pending(c, cfg, r, &id, attempts, &original)?;
+            }
             owner = Some(original);
         }
         let used = c
@@ -306,6 +397,9 @@ fn finish(
     };
     let state = match outcome {
         "blocked" if result["receipt"]["status"] == "needs-approval" => "waiting",
+        // An arrival during review invalidates this candidate, not the
+        // operator directions. Rebind them to the next evidence snapshot.
+        "blocked" if result["receipt"]["reason"] == "inbox-changed" => "superseded",
         "review-rejected" | "test-failed" | "interrupted" | "adapter-error" if n < j.limit => {
             "queued"
         }
@@ -313,7 +407,7 @@ fn finish(
         _ => outcome,
     };
     let t = c.transaction()?;
-    let previous = if state == "waiting" {
+    let previous = if reserved(state) {
         &j.previous
     } else {
         &result["feedback"]
@@ -341,12 +435,7 @@ fn finish(
         &json!({"persona":persona,"outcome":outcome,"feedback":result["feedback"]}),
     )?;
     let ticket = board::ticket(&j.id, n);
-    board::finish(
-        &t,
-        &ticket,
-        state == "waiting",
-        &json!({"outcome":outcome,"attempt":n}),
-    )?;
+    board::settle(&t, &ticket, state, &json!({"outcome":outcome,"attempt":n}))?;
     if matches!(source, "test" | "review" | "delivery") {
         board::handoff(&t, &ticket, source, &result["feedback"]["code"])?;
     }
@@ -405,13 +494,22 @@ pub(super) fn dispatch(
         let result = if j.state == "committing" && j.receipt["head"] == delivery::head(&r.delivery)?
         {
             json!({"state":"merged","feedback":{"code":"accepted"},"receipt":j.receipt,"recovered":true})
+        } else if j.state == "running" && j.receipt.is_object() {
+            // Only reserved rechecks enter running with a receipt. Reuse
+            // the original input so publish can retire stale evidence.
+            let mut receipt = unavailable(&j, "recheck-interrupted");
+            let mut result =
+                json!({"job":j.id,"persona":persona,"recovered":true,"swarm":receipt["swarm"]});
+            defer(&j, &mut result, &mut receipt);
+            result["receipt"] = receipt;
+            result
         } else {
             json!({"state":"interrupted","feedback":{"code":"interrupted"}})
         };
         finish(c, cfg, &j, j.attempts, &persona, &result)?;
         return Ok(result);
     }
-    let n = if j.state == "waiting" {
+    let n = if reserved(&j.state) {
         j.attempts
     } else {
         j.attempts + 1
@@ -443,10 +541,17 @@ pub(super) fn dispatch(
         "SELECT CASE outcome WHEN 'review-rejected' THEN 1 WHEN 'test-failed' THEN 2 ELSE 3 END FROM cycle_attempts WHERE job=? AND n=?",
         params![j.id,n-1],|r|r.get(0)).optional()?.unwrap_or(0);
     let mut runtime = runtime::Trial::new(cfg, r, n, prior);
-    let issue = json!({"id":j.id,"area":r.area,"code":r.code,"kind":j.kind,"attempt":n,"persona":persona,"previous":j.previous});
+    let mut issue = json!({"id":j.id,"area":r.area,"code":r.code,"kind":j.kind,"attempt":n,"persona":persona,"previous":j.previous});
     ensure!(cfg.permitted()?, "delivery paused");
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if !synchronized(&tx, classifier)? || inputs(&tx, r)? != j.input {
+    if !synchronized(&tx, classifier)? || inputs(&tx, r)? != j.input
+        || (j.state == "suspended" && !resume_allowed(cfg, &j.receipt)?)
+        || (cfg.triage.is_some() && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM factory_issues WHERE area=? AND code=? AND kind='product'
+             AND state NOT IN ('inactive','backlog','prioritized-backlog'))",
+            params![r.area, r.code], |row| row.get::<_, bool>(0),
+        )?)
+    {
         return Ok(Value::Null);
     }
     if !board::start(
@@ -454,14 +559,16 @@ pub(super) fn dispatch(
         &board::ticket(&j.id, n),
         persona,
         j.owner.is_some(),
-        j.state == "waiting",
+        &j.state,
     )? {
         return Ok(Value::Null);
     }
-    tx.execute("INSERT INTO cycle_jobs VALUES(?,?,?,'running',?,'null',NULL,?)
-        ON CONFLICT(job) DO UPDATE SET state='running',attempts=excluded.attempts,receipt=NULL,at=excluded.at",
-        params![j.id,r.area,r.code,n,now()])?;
+    let saved = reserved(&j.state).then(|| j.receipt.to_string());
+    tx.execute("INSERT INTO cycle_jobs VALUES(?,?,?,'running',?,'null',?,?)
+        ON CONFLICT(job) DO UPDATE SET state='running',attempts=excluded.attempts,receipt=excluded.receipt,at=excluded.at",
+        params![j.id,r.area,r.code,n,saved,now()])?;
     intake::attach_job(&tx, &j.id, &j.evidence)?;
+    intake::direct(&tx, &j.id, &j.evidence, &mut issue)?;
     tx.execute(
         "INSERT OR REPLACE INTO cycle_attempts VALUES(?,?,?,'running','{}',?)",
         params![j.id, n, persona, now()],
@@ -472,6 +579,7 @@ pub(super) fn dispatch(
     let hooks = runtime.as_mut().map(|h| h as &mut dyn delivery::Hooks);
     let mut flags = None;
     let outcome = delivery::run_extended(
+        &cfg.agents,
         &r.delivery,
         &issue,
         &cfg.cache,
@@ -480,8 +588,25 @@ pub(super) fn dispatch(
         |change| {
             ensure!(change.product == cfg.product, "wrong product in receipt");
             let digest = sha(&serde_json::to_vec(&(&issue, change, &j.input))?);
-            let decision=cfg.gate(&json!({"target":"product","digest":digest,"paths":change.paths,"attempts":n,"fixed":1,"regressions":0}))?;
-            receipt = json!({"digest":digest,"input":j.input,"status":decision.status,"reason":decision.reason,"base":change.base,"head":change.head,"paths":change.paths});
+            let mut decision = cfg.gate(&json!({"target":"product","digest":digest,"paths":change.paths,"attempts":n,"fixed":1,"regressions":0}))?;
+            if decision.status == "allow"
+                && (delivery::needs_human(change)
+                    || j.state == "waiting"
+                    || j.receipt["approval_required"] == true)
+            {
+                if learn::approval(cfg, &digest)? {
+                    decision.reason = "operator-approved".into();
+                } else {
+                    decision.status = "needs-approval".into();
+                    decision.reason = "risk-threshold".into();
+                }
+            }
+            receipt = json!({"digest":digest,"input":j.input,"status":decision.status,
+                "reason":decision.reason,"base":change.base,"head":change.head,"paths":change.paths,
+                "grade":change.audit.grade,"grade_source":delivery::grade_source(change)});
+            if delivery::needs_human(change) {
+                receipt["approval_required"] = json!(true);
+            }
             if decision.status != "allow" {
                 return Ok(false);
             }
@@ -508,6 +633,15 @@ pub(super) fn dispatch(
             *reverted = learn::rollback(c, cfg, trial.digest(), true)?;
             json!({"state":"adapter-error","feedback":{"code":"runtime-trap"}})
         }
+        Err(e)
+            if matches!(
+                e.downcast_ref::<delivery::AdapterError>(),
+                Some(delivery::AdapterError::Unavailable)
+            ) && receipt.is_null() =>
+        {
+            receipt = unavailable(&j, "adapter-unavailable");
+            json!({})
+        }
         Err(e) => {
             // After an authorized Git write, leave the receipt for reconciliation.
             if receipt["status"] != "allow" {
@@ -531,8 +665,29 @@ pub(super) fn dispatch(
     }
     result["job"] = json!(j.id);
     result["persona"] = json!(persona);
+    // A replay verifies the same cached bytes without dispatching proposers.
+    // Keep the original attribution only for that exact base and verified head.
+    if result["swarm"].is_null()
+        && !j.receipt["swarm"].is_null()
+        && !j.receipt["head"].is_null()
+        && receipt["head"] == j.receipt["head"]
+        && receipt["base"] == j.receipt["base"]
+    {
+        result["swarm"] = j.receipt["swarm"].clone();
+    }
+    if !result["swarm"].is_null() && !receipt.is_null() {
+        receipt["swarm"] = result["swarm"].clone();
+    }
     if let Some(key) = result.get("candidate") {
         receipt["candidate"] = key.clone();
+    }
+    if receipt["status"] == "blocked"
+        && matches!(
+            receipt["reason"].as_str(),
+            Some("model-unavailable" | "adapter-unavailable")
+        )
+    {
+        defer(&j, &mut result, &mut receipt);
     }
     if !receipt.is_null() {
         result["receipt"] = receipt;
