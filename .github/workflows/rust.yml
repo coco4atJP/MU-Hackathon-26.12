@@ -16,13 +16,10 @@ concurrency:
 
 jobs:
   checks:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
+    name: checks (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
-    steps:
+    steps: &rust-ci-steps
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
@@ -84,3 +81,11 @@ jobs:
           python3 tests/runtime-adapters-smoke.py
           python3 tests/runtime-cycle-smoke.py
           python3 examples/closed-loop/runtime_tools.py
+
+  checks-macos:
+    name: checks (macos-15)
+    # Keep the existing check name and full macOS coverage on main and manual runs.
+    if: github.event_name != 'pull_request'
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps: *rust-ci-steps
