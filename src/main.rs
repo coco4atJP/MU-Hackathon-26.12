@@ -207,6 +207,9 @@ enum Action {
     Dashboard {
         #[arg(long, default_value_t = 8787)]
         port: u16,
+        /// Enable local work requests for the routes in this cycle config.
+        #[arg(long, conflicts_with = "proxy_host")]
+        cycle_config: Option<PathBuf>,
         /// Explicit DNS name for the read-only dashboard behind a trusted local proxy.
         #[arg(long, requires = "proxy_user")]
         proxy_host: Option<String>,
@@ -356,6 +359,7 @@ fn run(cli: Cli) -> Result<Option<Value>> {
         }
         Action::Dashboard {
             port,
+            cycle_config,
             proxy_host,
             proxy_user,
             proxy_oidc,
@@ -363,7 +367,7 @@ fn run(cli: Cli) -> Result<Option<Value>> {
             let proxy = proxy_host
                 .as_deref()
                 .map(|host| (host, proxy_user.as_slice(), proxy_oidc));
-            http::dashboard(&cli.db, port, proxy)?;
+            http::dashboard(&cli.db, port, proxy, cycle_config.as_deref())?;
             return Ok(None);
         }
         Action::FeedbackDemo { port, manifest } => {

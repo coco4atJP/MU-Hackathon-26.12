@@ -15,6 +15,7 @@ struct Job<'a> {
     priority: i64,
     order: (i64, i64, i64, i64),
     input: (String, i64),
+    evidence: BTreeSet<String>,
     previous: Value,
     receipt: Value,
 }
@@ -99,12 +100,12 @@ fn publish<'a>(
             sha(&serde_json::to_vec(&(
                 &cfg.product,
                 r.key(),
-                ids,
+                &ids,
                 inputs(c, r)?,
                 retired,
             ))?)
         } else {
-            sha(&serde_json::to_vec(&(&cfg.product, r.key(), ids))?)
+            sha(&serde_json::to_vec(&(&cfg.product, r.key(), &ids))?)
         };
         // Preserve the existing budget even when observations arrive during a retry.
         let active:Option<String>=c.query_row("SELECT job FROM cycle_jobs WHERE area=? AND code=? AND state IN ('running','committing','queued','waiting') ORDER BY rowid LIMIT 1",
@@ -243,6 +244,7 @@ fn publish<'a>(
             priority: rank,
             order,
             input,
+            evidence: ids,
             previous: serde_json::from_str(&previous)?,
             receipt,
         });
@@ -459,6 +461,7 @@ pub(super) fn dispatch(
     tx.execute("INSERT INTO cycle_jobs VALUES(?,?,?,'running',?,'null',NULL,?)
         ON CONFLICT(job) DO UPDATE SET state='running',attempts=excluded.attempts,receipt=NULL,at=excluded.at",
         params![j.id,r.area,r.code,n,now()])?;
+    intake::attach_job(&tx, &j.id, &j.evidence)?;
     tx.execute(
         "INSERT OR REPLACE INTO cycle_attempts VALUES(?,?,?,'running','{}',?)",
         params![j.id, n, persona, now()],

@@ -1331,3 +1331,33 @@ body.anim-paused .mascot-svg * {
   .report .sectionhead { flex-wrap: wrap; gap: 4px 8px; }
   .report-grid { grid-template-columns: 1fr; }
 }
+
+#operator-requests {
+  border-top: 2px solid var(--ink);
+  padding: 12px 14px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: .88rem;
+}
+#operator-requests header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+#operator-requests h2 { margin: 0; font-size: 1rem; }
+#operator-requests h3 { margin: 8px 0 4px; font-size: .88rem; }
+#operator-requests header span { background: var(--chalk); border-radius: 4px; padding: 2px 6px; }
+#operator-requests form { display: grid; gap: 6px; }
+#operator-requests label { font-weight: 700; }
+#operator-requests :is(select, textarea) {
+  width: 100%;
+  border: 1px solid var(--ink-soft);
+  border-radius: 4px;
+  padding: 7px;
+  background: white;
+  color: var(--ink);
+  font: inherit;
+}
+#operator-requests textarea { resize: vertical; }
+#operator-requests button { justify-self: start; }
+#operator-requests button:disabled { opacity: .55; cursor: not-allowed; }
+#operator-receipts { margin: 0; padding: 0; list-style: none; }
+#operator-receipts li { padding: 5px 0; border-top: 1px solid #d3d6d9; overflow-wrap: anywhere; }
+#operator-receipts strong, #operator-receipts code { margin-inline-end: .5em; }
+#operator-receipts p { margin: 2px 0; white-space: pre-wrap; }

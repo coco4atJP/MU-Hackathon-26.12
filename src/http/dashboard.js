@@ -699,6 +699,113 @@
     }
   }
 
+  const requestForm = $("operator-request-form");
+  let requestPending = null;
+  let requestBusy = false;
+  let intakeReady = false;
+  let intakeRoutes = null;
+
+  async function refreshOperatorRequests() {
+    if (!requestForm) return;
+    const route = $("operator-route");
+    const submit = $("operator-submit");
+    const empty = $("operator-empty");
+    try {
+      const response = await fetch("/api/operator-requests", { cache: "no-store" });
+      if (!response.ok) throw new Error("request history unavailable");
+      const snapshot = await response.json();
+      const signature = JSON.stringify(snapshot.routes);
+      if (signature !== intakeRoutes) {
+        intakeRoutes = signature;
+        const placeholder = new Option("ルートを選ぶ", "", true, true);
+        placeholder.disabled = true;
+        route.replaceChildren(placeholder, ...snapshot.routes.map(
+          ([area, code]) => new Option(area + " / " + code, area + "/" + code)
+        ));
+      }
+      intakeReady = snapshot.ready && snapshot.routes.length > 0;
+      empty.textContent = !snapshot.ready
+        ? "同じデータベースで cycle を起動してください。"
+        : !snapshot.routes.length ? "この設定に作業ルートがありません。"
+        : snapshot.items.length ? "" : "依頼はまだありません。";
+      const labels = {
+        received: "受付済み", triage: "仕分け・確認待ち", queued: "再試行待ち",
+        running: "実行中", committing: "統合中", waiting: "承認待ち",
+        merged: "統合済み（本番未反映）", superseded: "差し替え待ち",
+        exhausted: "試行終了", blocked: "保留", unreproduced: "再現せず"
+      };
+      $("operator-receipts").replaceChildren(...snapshot.items.map(item => {
+        const li = document.createElement("li");
+        const badge = document.createElement("strong");
+        badge.textContent = labels[item.state] || "処理終了";
+        const id = document.createElement("code");
+        id.textContent = item.id;
+        const description = document.createElement("span");
+        description.textContent = item.area + " / " + item.code +
+          (item.attempts ? " · 試行 " + item.attempts : "");
+        li.append(badge, id, description);
+        if (item.note) {
+          const note = document.createElement("p");
+          note.textContent = item.note;
+          li.append(note);
+        }
+        return li;
+      }));
+    } catch (_) {
+      intakeReady = false;
+      empty.textContent = "受付の更新に失敗しました。";
+    } finally {
+      route.disabled = !intakeReady || requestBusy;
+      submit.disabled = !intakeReady || requestBusy;
+    }
+  }
+
+  requestForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const route = $("operator-route");
+    const submit = $("operator-submit");
+    const feedback = $("operator-feedback");
+    const note = $("operator-note");
+    if (requestBusy || !intakeReady || !route.value) return;
+    const [area, code] = route.value.split("/");
+    const value = note.value;
+    if (!requestPending || requestPending.area !== area ||
+        requestPending.code !== code || requestPending.note !== value) {
+      requestPending = { id: crypto.randomUUID().replaceAll("-", ""), area, code, note: value };
+    }
+    requestBusy = true;
+    submit.disabled = true;
+    route.disabled = true;
+    note.disabled = true;
+    feedback.textContent = "送信中…";
+    try {
+      const response = await fetch("/api/operator-requests", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(requestPending),
+      });
+      if (!response.ok) {
+        feedback.textContent = response.status === 422
+          ? "この依頼は登録できませんでした。作業ルートを確認してください。"
+          : "受付を確認できませんでした。同じ内容で再送できます。";
+        return;
+      }
+      const { id } = await response.json();
+      feedback.textContent = "受け付けました。受付番号 " + id;
+      note.value = "";
+      route.value = "";
+      requestPending = null;
+      await refreshOperatorRequests();
+    } catch (_) {
+      feedback.textContent = "受付を確認できませんでした。同じ内容で再送できます。";
+    } finally {
+      requestBusy = false;
+      submit.disabled = !intakeReady;
+      route.disabled = !intakeReady;
+      note.disabled = false;
+    }
+  });
+
   async function refreshNow(fromClick = false) {
     if (state.loading) return;
     state.loading = true;
@@ -711,6 +818,7 @@
       const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) throw new Error("snapshot unavailable");
       applySnapshot(await res.json());
+      await refreshOperatorRequests();
       if (fromClick) reactMascot("更新ヨシ!", true);
     } catch (_) {
       // Preserve the dated record, but do not present an old poll as fresh.
@@ -878,6 +986,7 @@
     if (board && !afterCursor) state.tab = "swarm";
   }
   applySimMode("after", false);
+  void refreshOperatorRequests();
   syncAnimationToggle();
   syncAutoRefresh();
   switchTab(state.tab);

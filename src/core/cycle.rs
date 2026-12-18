@@ -2,6 +2,7 @@
 //! but never an authority to change the evaluator or write to a deployed product.
 mod authority;
 mod board;
+pub mod intake;
 mod jobs;
 mod learn;
 mod runtime;

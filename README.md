@@ -31,6 +31,7 @@ python3 examples/closed-loop/demo.py
 ## 詳しく見る
 
 - **つなぐ**：[既存プロダクトへの導入](docs/integration.md) · [常駐運用・モデル接続](docs/factory-execution.md)
+- **使う**：[ダッシュボードから工場に作業を依頼](docs/cycle.md#ダッシュボードから作業を依頼)
 - **仕組みを読む**：[実行基盤の自己改修](docs/runtime.md) · [独立監査](docs/audit.md) · [Leanによる検証](docs/proofs.md)
 - **開発に参加する**：[開発ガイド](CONTRIBUTING.md)
 
