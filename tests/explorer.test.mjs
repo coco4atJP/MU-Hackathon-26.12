@@ -37,7 +37,7 @@ async function app(t) {
       await writeFile(record, JSON.stringify(replay));
       args.push("--replay", record);
     }
-    const answer = await run(process.execPath, args, { timeout: 15000 }).catch(e => e);
+    const answer = await run(process.execPath, args, { timeout: 25000 }).catch(e => e);
     assert.equal(answer.code ?? 0, expected, JSON.stringify([answer.stdout, answer.stderr]));
     assert.equal(answer.stderr, "");
     assert.doesNotMatch(answer.stdout, /private-|Factory QA|#save|https?:\/\//);
@@ -174,6 +174,9 @@ test("the static export refuses network, hidden files, symlinks, untrusted endpo
     + '/").catch(() => {})</script><button>Open</button>');
   assert.equal((await exercise({}, undefined, 2)).reason, "blocked-request");
   assert.equal(requests, 0);
+  const offline = await exercise({ chrome: join(dir, "private-missing-browser") }, undefined, 2);
+  assert.equal(offline.state, "unavailable");
+  assert.equal(offline.reason, "browser-start-failed");
   await writeFile(join(dir, "private.js"), 'throw new Error("private-page")');
   await symlink(join(dir, "private.js"), join(root, "alias.js"));
   await asset(".secret.js", 'throw new Error("private-page")');

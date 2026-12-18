@@ -106,7 +106,7 @@ def explore(config, root, replay=None, candidate=False):
         with subprocess.Popen(cmd, cwd=work, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
             try:
-                raw, _ = process.communicate(timeout=95 if "dexter" in config["options"] else 17)
+                raw, _ = process.communicate(timeout=95 if "dexter" in config["options"] else 25)
             finally:
                 if process.poll() is None:
                     try:

@@ -87,7 +87,7 @@ node tester/explorer.mjs --config "$PWD/goal.json" \
 
 ## 隔離範囲と上限
 
-[explorer.mjs](../tester/explorer.mjs) は HTML、JavaScript、CSS、JSON、画像、フォントなど対象の静的ファイルをメモリーに読み、仮想オリジン `https://product.factory.invalid/` の GET にだけ応答します。ドットで始まる項目、`node_modules`、シンボリックリンクは配信せず、複数のハードリンクを持つ配信対象は拒否します。上限は 4,096 項目、深さ 16、1 ファイル 8 MiB、合計 32 MiB、1 画面 256 個の操作対象です。通常の実行時間上限は 9.8 秒です。
+[explorer.mjs](../tester/explorer.mjs) は HTML、JavaScript、CSS、JSON、画像、フォントなど対象の静的ファイルをメモリーに読み、仮想オリジン `https://product.factory.invalid/` の GET にだけ応答します。ドットで始まる項目、`node_modules`、シンボリックリンクは配信せず、複数のハードリンクを持つ配信対象は拒否します。上限は 4,096 項目、深さ 16、1 ファイル 8 MiB、合計 32 MiB、1 画面 256 個の操作対象です。通常の実行時間上限は 20 秒です。ブラウザーを起動できないときは `browser-start-failed`、ページの読み込みが時間切れになったときは `navigation-timeout` として、製品の判定を保留します。
 
 明示的に [Dexter](dexter.md) を選んだ場合だけ、クリック位置の推定にブラウザーの表示画像とボタン名を使います。初期化時は `--dexter ws://127.0.0.1:8765/ws`、単体実行時は設定の `dexter` に同 URL を指定します。接続先は明示したポートと `/ws` を持つループバック IP に限ります。時間上限は 90 秒です。接続や推定が失敗した場合は `dexter-unavailable` として保留し、通常クリックへの自動切り替えは行いません。
 

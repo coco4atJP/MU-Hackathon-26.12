@@ -130,8 +130,8 @@ async function session(browser, files, cfg) {
   });
   const live = { context, page: await context.newPage(), issue: "", fault: "" };
   const { page } = live;
-  page.setDefaultTimeout(950);
-  page.setDefaultNavigationTimeout(2200);
+  page.setDefaultTimeout(3000);
+  page.setDefaultNavigationTimeout(6000);
   page.on("pageerror", error => {
     live.fault ||= digest([error.name, error.message.slice(0, 2048)]);
   });
@@ -182,7 +182,8 @@ async function session(browser, files, cfg) {
     return live;
   } catch (e) {
     await context.close();
-    throw live.issue ? new Refusal(live.issue) : e;
+    if (e instanceof Refusal) throw e;
+    throw new Refusal(live.issue || (e?.name === "TimeoutError" ? "navigation-timeout" : "navigation-failed"));
   }
 }
 
@@ -467,11 +468,11 @@ async function run() {
   requireThat(!values.replay || replay, "invalid-replay");
   const executablePath = cfg.chrome || process.env.FACTORY_TEST_CHROME;
   const browser = await chromium.launch({
-    headless: true, executablePath, timeout: 4500,
+    headless: true, executablePath, timeout: 8000,
     args: ["--disable-background-networking", "--disable-extensions",
       "--host-resolver-rules=MAP * ~NOTFOUND", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
       "--proxy-server=http://127.0.0.1:1", "--proxy-bypass-list=<-loopback>"],
-  });
+  }).catch(() => { throw new Refusal("browser-start-failed"); });
   try {
     activeBrowser = browser;
     const first = await exercise(browser, files, cfg, replay);
@@ -498,7 +499,7 @@ function fail(reason) {
   process.stdout.write(JSON.stringify({ state: "unavailable", reason, actions: [],
     coverage: { actions: 0, states: 0 } }) + "\n", () => { process.exitCode = 2; });
 }
-let deadline = setTimeout(() => fail("timeout"), 9800);
+let deadline = setTimeout(() => fail("timeout"), 20000);
 try {
   const record = await run();
   if (!finished) {
@@ -506,7 +507,7 @@ try {
     console.log(JSON.stringify(record));
   }
 } catch (e) {
-  fail(e instanceof Refusal ? e.message : "unavailable");
+  fail(e instanceof Refusal ? e.message : e?.name === "TimeoutError" ? "browser-timeout" : "unavailable");
 } finally {
   clearTimeout(deadline);
 }
