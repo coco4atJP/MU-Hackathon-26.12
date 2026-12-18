@@ -76,11 +76,23 @@ jobs:
           install -m 0644 fixtures/decision-signals.toml package/fixtures/
           install -m 0755 scripts/pi-runtime.py package/scripts/
           install -m 0644 runtime/pi/{package.json,package-lock.json,LICENSE.Pi} package/runtime/pi/
+          install -m 0755 scripts/{setup-factory,harness-rsi}.py package/scripts/
+          install -m 0755 workers/{grade_model,resident_model}.py package/workers/
+          install -m 0644 workers/{pi_harness,pi_architecture,pi_evolution}.py package/workers/
+          install -m 0755 workers/browser_probe.py package/workers/
+          install -m 0644 runtime/pi/architecture-eval.json package/runtime/pi/
+          mkdir -p package/tester
+          install -m 0644 tester/{explorer.mjs,dexter.mjs,package.json,package-lock.json} package/tester/
+          install -m 0644 docs/{explorer,browser-cycle,dexter,pi-architecture}.md package/docs/
+          install -m 0644 runtime/pi/harness-eval.json package/runtime/pi/
+          install -m 0644 docs/{setup,grades,resident-swarm,recurrence,harness-rsi,operator,cycle-recovery}.md package/docs/
           tar -C package --sort=name --mtime="@$(git show -s --format=%ct)" --owner=0 --group=0 --numeric-owner -cf - . | gzip -n > bundle/factory-linux-x86_64.tar.gz
           mkdir extracted
           tar -xzf bundle/factory-linux-x86_64.tar.gz -C extracted
           python3 extracted/examples/closed-loop/demo.py --factory "$PWD/extracted/factory"
           python3 extracted/examples/closed-loop/evolution.py --factory "$PWD/extracted/factory"
+          python3 extracted/scripts/setup-factory.py init --example clock --out "$RUNNER_TEMP/check-clock" --model offline
+          python3 extracted/scripts/setup-factory.py doctor "$RUNNER_TEMP/check-clock"
           python3 extracted/examples/closed-loop/runtime_tools.py --factory "$PWD/extracted/factory"
           python3 tests/audit-smoke.py "$PWD/extracted/factory"
           bash tests/pilot-service-smoke.sh "$PWD/extracted/factory" "$PWD/extracted/workers/basket_solver.py"

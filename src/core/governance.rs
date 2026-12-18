@@ -182,7 +182,10 @@ pub fn product_path(path: &str) -> bool {
 /// Product owners add nonstandard paths in their protected configuration.
 pub fn control_path(path: &str) -> bool {
     let lowercase = path.to_ascii_lowercase();
-    if lowercase == "runtime/pi" || lowercase.starts_with("runtime/pi/") {
+    if lowercase == "runtime/pi"
+        || lowercase.starts_with("runtime/pi/")
+        || lowercase.starts_with("src/core/delivery/")
+    {
         return true;
     }
     lowercase.split('/').any(|part| {
@@ -451,14 +454,22 @@ mod tests {
             "src/core/model_worker.rs",
             "src/core/decision_remote.rs",
             "runtime/pi/package-lock.json",
+            "runtime/pi/architecture-eval.json",
             "swarm/runtime.rs",
             "workers/runtime_wasm.py",
+            "workers/pi_architecture.py",
+            "workers/pi_evolution.py",
+            "workers/browser_probe.py",
             "control/runtime-eval.json",
             "workers/model_http.py",
             "src/http.rs",
             "src/http/dashboard.rs",
             "src/http/dashboard.js",
             "tester/agent-browser.mjs",
+            "tester/dexter.mjs",
+            "tester/explorer.mjs",
+            "tester/package.json",
+            "tester/package-lock.json",
             "tester/editor.html",
             "src/core/governance.rs",
             "src/permissions.rs",

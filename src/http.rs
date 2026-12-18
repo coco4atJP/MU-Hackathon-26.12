@@ -161,6 +161,8 @@ type Counts = std::collections::BTreeMap<String, i64>;
 #[serde(rename_all = "lowercase")]
 enum CycleState {
     Running,
+    Recovering,
+    Attention,
     Paused,
     Idle,
     Blocked,
@@ -194,6 +196,11 @@ struct CycleStatus {
     attempts: u64,
     pending: u64,
     failures: Option<u64>,
+    retrying: Option<u64>,
+    suspended: Option<u64>,
+    exhausted: Option<u64>,
+    blocked_jobs: Option<u64>,
+    triage_pending: Option<u64>,
     topology_version: Option<u64>,
     factory_version: Option<u64>,
     runtime_version: Option<u64>,
@@ -233,14 +240,15 @@ fn cycle_board(c: &Connection, visible_issues: &[Value]) -> Result<Option<Value>
     }
     let mut departments = json!({});
     for dept in ["engineering", "testing", "feedback"] {
-        departments[dept] = json!({"open":0,"claimed":0,"running":0,"waiting":0});
+        departments[dept] =
+            json!({"open":0,"claimed":0,"running":0,"waiting":0,"retrying":0,"suspended":0});
     }
     let now = chrono::Utc::now().timestamp();
     let mut active = vec![];
     let mut tickets = c.prepare(
         "SELECT ticket,department,state,owner,expires_at,attempt,area,code FROM cycle_board
          WHERE department IN ('engineering','testing','feedback')
-           AND state IN ('open','claimed','running','waiting')
+           AND state IN ('open','claimed','running','waiting','retrying','suspended')
          ORDER BY updated_at DESC,rowid DESC",
     )?;
     let mut rows = tickets.query([])?;
@@ -283,7 +291,7 @@ fn cycle_board(c: &Connection, visible_issues: &[Value]) -> Result<Option<Value>
         "SELECT ticket,department,at,event,owner FROM cycle_board_events
          WHERE department IN ('engineering','testing','feedback')
            AND event IN ('posted','claimed','released','expired','started','waiting',
-                         'finished','ineligible','withdrawn','handoff')
+                         'finished','ineligible','withdrawn','handoff','retrying','suspended','resumed')
          ORDER BY id DESC LIMIT 12",
     )?;
     let recent = events
@@ -307,6 +315,115 @@ fn cycle_board(c: &Connection, visible_issues: &[Value]) -> Result<Option<Value>
         json!({"departments":departments,"total":total,"active":active,"recent":recent,
                    "approvals":approvals}),
     ))
+}
+
+// Product labels, selector hashes, URLs, screenshots, trace and event IDs
+// never cross this boundary. Only known actions and reasons can be displayed.
+fn browser_history(c: &Connection) -> Result<Vec<Value>> {
+    if !c.table_exists(None, "cycle_browser_runs")? {
+        return Ok(vec![]);
+    }
+    let mut query = c.prepare(
+        "SELECT id, at, area, code, state, detail, event_id IS NOT NULL
+           FROM cycle_browser_runs
+          WHERE state IN ('finding','improvement','passed','verified','unavailable')
+            AND typeof(at)='integer' AND at BETWEEN 0 AND 253402300799
+            AND length(CAST(area AS BLOB)) BETWEEN 1 AND 64
+            AND length(CAST(code AS BLOB)) BETWEEN 1 AND 64
+            AND typeof(detail)='text' AND length(CAST(detail AS BLOB))<=4096
+          ORDER BY id DESC LIMIT 20",
+    )?;
+    let mut runs = vec![];
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let (Ok(area), Ok(code)) = (row.get::<_, String>(2), row.get::<_, String>(3)) else {
+            continue;
+        };
+        if !core::token(&area) || !core::token(&code) {
+            continue;
+        }
+        let state: String = row.get(4)?;
+        let mut item = json!({
+            "id":row.get::<_,i64>(0)?, "at":row.get::<_,u64>(1)?,
+            "area":area, "code":code, "state":state,
+            "reported":row.get::<_,bool>(6)?
+        });
+        if state != "unavailable" {
+            let Ok(raw) = row.get::<_, String>(5) else {
+                continue;
+            };
+            let Ok(d) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let Some(actions) = d["actions"].as_array() else {
+                continue;
+            };
+            if actions.len() > 64
+                || d["steps"].as_u64() != Some(actions.len() as u64)
+                || !matches!(d["states"].as_u64(), Some(1..=128))
+                || !actions.iter().all(|a| {
+                    matches!(
+                        a.as_str(),
+                        Some("fill" | "click" | "check" | "select" | "reload" | "type" | "press")
+                    )
+                })
+            {
+                continue;
+            }
+            item["states"] = d["states"].clone();
+            item["actions"] = d["actions"].clone();
+            if matches!(
+                d["reason"].as_str(),
+                Some("page-error" | "invariant" | "small-target" | "missing-label" | "extra-steps")
+            ) {
+                item["reason"] = d["reason"].clone();
+                if d["improvement"] == true
+                    && let (Some(measured), Some(limit)) =
+                        (d["observed"].as_u64(), d["limit"].as_u64())
+                    && measured <= 1_000_000
+                    && limit <= 1_000_000
+                {
+                    item["observed"] = json!(measured);
+                    item["limit"] = json!(limit);
+                }
+            }
+        }
+        runs.push(item);
+    }
+    Ok(runs)
+}
+
+// The adoption log is local only. Never copy evidence, candidate text, paths,
+// digests, approval data or arbitrary assessment JSON into a snapshot.
+fn rsi_history(c: &Connection) -> Result<Vec<Value>> {
+    let available: bool = c.query_row(
+        "SELECT count(*)=4 FROM pragma_table_info('cycle_changes')
+         WHERE name IN ('target','status','assessment','at')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !available {
+        return Ok(Vec::new());
+    }
+    let mut query = c.prepare(
+        "SELECT at,target,status,
+          CASE WHEN json_valid(assessment) THEN
+            CASE WHEN json_type(assessment,'$.fixed')='integer' THEN json_extract(assessment,'$.fixed') END END,
+          CASE WHEN json_valid(assessment) THEN
+            CASE WHEN json_type(assessment,'$.regressions')='integer' THEN json_extract(assessment,'$.regressions') END END
+         FROM cycle_changes
+         WHERE target IN ('feedback','swarm','topology','factory','runtime')
+           AND status IN ('allow','blocked','needs-approval','superseded','reverted')
+           AND typeof(at)='integer' AND at BETWEEN 0 AND 253402300799
+         ORDER BY at DESC,rowid DESC LIMIT 8")?;
+    let rows = query.query_map([], |r| {
+        let count = |index: usize| r.get::<_, u32>(index).ok();
+        Ok(
+            json!({"at":r.get::<_,u64>(0)?, "target":r.get::<_,String>(1)?,
+                  "status":r.get::<_,String>(2)?, "fixed":count(3), "regressions":count(4)}),
+        )
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn counts(c: &Connection, sql: &str) -> Result<Counts> {
@@ -408,6 +525,8 @@ fn snapshot_with_report(
     if lan {
         return Ok((s, None));
     }
+    s["rsi_history"] = json!(rsi_history(&t)?);
+    s["browser_history"] = json!(browser_history(&t)?);
     if let Some(cycle) = cycle_status(&t)? {
         s["cycle"] = json!(cycle);
     }

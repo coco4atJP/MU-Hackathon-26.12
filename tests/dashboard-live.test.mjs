@@ -22,7 +22,7 @@ const systemChrome = process.env.FACTORY_TEST_CHROME || [
 ].find(existsSync);
 
 test(
-  "dashboard polling refreshes report and pager while excluding inactive issues",
+  "dashboard polling refreshes reports, active issues and browser traces",
   { skip: chromium ? false : "install tester Playwright dependencies to run browser checks" },
   async () => {
     const factory = resolve(root, "target/debug/factory");
@@ -123,8 +123,9 @@ test(
       sqlite.prepare("INSERT INTO cycle_board_events VALUES(2,?,'feedback',?,'started','triage','private-mark')")
         .run(id(3), now);
       for (let n = 2; n <= 51; n++) {
+        const kind = n === 2 ? "agent-tester" : n === 3 ? "friction" : "product";
         insertIssue.run(
-          id(n), "product", "editor", `symptom-${n}`, "needs-triage",
+          id(n), kind, "editor", `symptom-${n}`, kind === "product" ? "needs-triage" : "investigate",
           `["evidence-${n}"]`, "2026-01-01T00:00:00Z"
         );
       }
@@ -190,7 +191,69 @@ test(
         }
       }
       assert.deepEqual(errors, []);
-      await page.locator('[data-tab="issues"]').click();
+      // A probe can be enabled after startup. Its status comes from recorded
+      // runs, independently of the synthetic replay or the Swarm event log.
+      await page.setViewportSize({ width: 1366, height: 768 });
+      const flowHeight = () => page.locator(".flow-canvas").evaluate((el) => el.clientHeight);
+      const before = await flowHeight();
+      await page.locator("#browser-tab").click();
+      assert.equal(await page.locator("#browser-empty").isVisible(), true);
+      sqlite.exec(`CREATE TABLE cycle_browser_runs(id INTEGER PRIMARY KEY, at INTEGER, probe TEXT,
+        area TEXT, code TEXT, state TEXT, detail TEXT, event_id TEXT)`);
+      const record = sqlite.prepare(
+        "INSERT INTO cycle_browser_runs(at,probe,area,code,state,detail,event_id) " +
+        "VALUES(?,'private-mark','editor','save',?,?,?)"
+      );
+      const log = (state, reason, extra = {}, actions = ["fill", "click", "reload"]) => {
+        record.run(now, state, JSON.stringify(state === "unavailable" ? {} : {
+          reason, actions, steps: actions.length, states: 4, trace: "private-mark", ...extra,
+        }), state === "improvement" ? "private-mark" : null);
+      };
+      for (let index = 0; index < 18; index++) log("passed", "ok");
+      log("finding", "page-error", {}, Array(64).fill("click"));
+      log("unavailable");
+      log("improvement", "missing-label", { improvement: true, observed: 0, limit: 1 });
+      log("verified", "extra-steps", { improvement: true, observed: 2, limit: 2 });
+      log("improvement", "small-target", { improvement: true, observed: 24, limit: 44 });
+      const runs = page.locator("#browser-history > li");
+      await runs.nth(19).waitFor({ timeout: 12000 });
+      assert.equal(await runs.count(), 20);
+      assert.equal(await page.locator("#browser-empty").isHidden(), true);
+      assert.equal(await flowHeight(), before);
+      assert.match(await runs.first().innerText(), /改善候補/);
+      assert.match(await runs.first().innerText(), /24px（目標 44px以上）/);
+      assert.match(await runs.first().innerText(), /3 操作 · 探索 4 状態 · 新規報告/);
+      assert.deepEqual(await runs.first().locator("ol li").allTextContents(), ["入力", "クリック", "再読み込み"]);
+      assert.match(await runs.nth(1).innerText(), /再検証に合格/);
+      assert.match(await runs.nth(1).innerText(), /2回（目標 2回以下）/);
+      assert.match(await runs.nth(2).innerText(), /操作要素の名前.*なし/);
+      assert.match(await runs.nth(3).innerText(), /検査できず/);
+      assert.match(await runs.nth(4).innerText(), /不具合を検出/);
+      assert.match(await runs.nth(5).innerText(), /異常なし/);
+      assert.doesNotMatch(await runs.nth(5).textContent(), /再検証/);
+      assert.doesNotMatch(await page.content(), /private-mark/);
+      await runs.nth(4).locator("summary").click();
+      assert.equal(await runs.nth(4).locator("ol li").count(), 64);
+      for (const width of [320, 390, 1024, 1366]) {
+        await page.setViewportSize({ width, height: 768 });
+        for (const selector of ["body", ".hw-tab", "#browser-runs", "#browser-history"]) {
+          const fits = await page.locator(selector).evaluateAll((els) =>
+            els.every((el) => el.scrollWidth <= el.clientWidth + 1));
+          assert.ok(fits, `${selector} overflow at ${width}px`);
+        }
+      }
+      await page.reload();
+      assert.equal(await page.locator("#browser-runs").isVisible(), true);
+      assert.equal(await runs.first().locator("ol").isVisible(), true);
+      assert.deepEqual(errors, []);
+      // The investigation counter includes autonomous probes as well as
+      // user friction reports. Its filter must show both sources.
+      assert.equal(await page.locator("#sub-investigate").textContent(), "2");
+      await page.locator("#sub-investigate").click();
+      const visible = page.locator("#issues-stack .ticket-card:visible");
+      assert.equal(await visible.count(), 2);
+      assert.match(await visible.first().innerText(), /自動探索/);
+      await page.locator('.filter-chip[data-filter="all"]').click();
       await page.locator("#issues-pager a").click();
       await page.waitForLoadState("load");
       assert.equal(await page.locator("#issues-stack .ticket-card[data-kind]").count(), 1);

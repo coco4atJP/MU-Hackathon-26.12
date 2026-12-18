@@ -1,13 +1,18 @@
-"""Compare the executable Lean specification with the real monitor subprocess."""
+"""Check Lean against the monitor subprocess and the Pi session validator."""
 from itertools import product
 import json
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "workers"))
+import pi_architecture as arch
+
+
 MONITOR = ROOT / "target/debug/factory-monitor"
 DIGEST = "a" * 64
 TARGETS = {
@@ -54,11 +59,17 @@ def candidates():
         ".github/workflows/rust.yml", ".git/config", "src/../x", "/tmp/x",
         "src/core.rs", "src/core/model_worker.rs", "src/core/decision_remote.rs",
         "src/core/cycle/runtime.rs", "src/core/cycle/runtime/evolution.rs", "src/core/delivery.rs",
+        "src/core/delivery/audit.rs", "src/core/delivery/swarm.rs", "workers/grade_model.py",
+        "workers/resident_model.py", "workers/pi_harness.py", "scripts/harness-rsi.py",
+        "runtime/pi/harness-eval.json", "runtime/pi/architecture-eval.json", "scripts/setup-factory.py",
+        "workers/pi_architecture.py", "workers/pi_evolution.py", "workers/browser_probe.py",
+        "tester/dexter.mjs", "tester/explorer.mjs", "tester/package.json", "tester/package-lock.json",
+        "runtime/pi/package-lock.json",
         "workers/runtime_wasm.py", "workers/runtime_wasm.mjs", "workers/runtime_model.py",
         "workers/runtime_decision.py", "workers/runtime_pi.py", "workers/model_http.py",
         "workers/issue_decision_model.py", "workers/policy_wasm.py", "runtime/pi/package.json", "SWARM/RUNTIME.RS",
         "runtime-eval.json", "runtime-grants/" + DIGEST, "model_http.py", "src/.gitattributes",
-        "swarm/runti\u200bme.rs", "src/fix file.rs", "src/view.rs.", "a" * 257,
+        "swarm/runti\u200bme.rs", "SRC/CORE/DELIVERY/other.rs", "src/fix file.rs", "src/view.rs.", "a" * 257,
         "SWARM/POLICY.RS", "TOPOLOGY.JSON", "src/LEAn/proof.txt", "Cargo.toml",
     ):
         yield dict(ordinary, paths=[sensitive])
@@ -67,6 +78,78 @@ def candidates():
     for count in (64, 65):
         yield dict(ordinary, paths=[f"src/view{i}.rs" for i in range(count)])
     yield dict(ordinary, target="supervisor", paths=["src/bin/factory-monitor.rs"])
+
+
+def session_graphs():
+    # Test the phase checker separately from JSON syntax, node names and DAG
+    # validation. Include forbidden sequences as well as generated programs.
+    actions = ("plan", "propose", "critic", "replan", "save", "restore", "unwrap")
+    for length in range(4):
+        for steps in product(actions, repeat=length):
+            nodes = {f"n{length}": {"op": "emit"}}
+            for i, op in enumerate(steps):
+                nodes[f"n{i}"] = {"op": op, "next": f"n{i+1}"}
+                if op == "unwrap":
+                    nodes[f"n{i}"]["formats"] = ["bare"]
+            yield {"entry": "n0", "nodes": nodes}
+    # A join may be valid on one incoming path and illegal on the other.
+    for action in ("plan", "save", "critic", "replan"):
+        for after in ("restore", "replan", "save"):
+            yield {"entry": "draft", "nodes": {
+                "draft": {"op": "propose", "next": "fork"},
+                "fork": {"op": "branch", "if": "applicable", "yes": "a", "no": "join"},
+                "a": {"op": action, "next": "join"},
+                "join": {"op": after, "next": "done"},
+                "done": {"op": "emit"},
+            }}
+    for condition in ("retry", "applicable"):
+        yield {"entry": "gate", "nodes": {
+            "gate": {"op": "branch", "if": condition, "yes": "plan", "no": "draft"},
+            "plan": {"op": "plan", "next": "draft"},
+            "draft": {"op": "propose", "next": "done"},
+            "done": {"op": "emit"},
+        }}
+    # Individually well-typed steps can exceed the absolute turn ceiling.
+    yield {"entry": "plan", "nodes": {
+        "plan": {"op": "plan", "next": "draft"},
+        "draft": {"op": "propose", "next": "critic"},
+        "critic": {"op": "critic", "next": "repair"},
+        "repair": {"op": "replan", "next": "done"},
+        "done": {"op": "emit"},
+    }}
+    # Even a task predicate is forbidden between a critic and its replan.
+    yield {"entry": "draft", "nodes": {
+        "draft": {"op": "propose", "next": "critic"},
+        "critic": {"op": "critic", "next": "gate"},
+        "gate": {"op": "branch", "if": "retry", "yes": "first", "no": "second"},
+        "first": {"op": "replan", "next": "done"},
+        "second": {"op": "replan", "next": "done"},
+        "done": {"op": "emit"},
+    }}
+    yield from arch.candidates(None, sorted(arch.SIGNALS), limit=8)
+    first = arch.candidates(None, ["stale-context"])[0]
+    yield from arch.candidates(first, ["stale-context", "ambiguous-context"], limit=8)
+
+
+def unfold(graph):
+    """Represent each path to a shared node independently for Lean."""
+    def visit(name):
+        node = graph["nodes"][name]
+        if node["op"] == "emit":
+            return "emit"
+        if node["op"] == "branch":
+            return {"branch": {"draftOnly": node["if"] not in ("retry", "multi-file", "large-task"),
+                               "yes": visit(node["yes"]), "no": visit(node["no"])}}
+        return {"step": {"action": node["op"], "rest": visit(node["next"])}}
+    return visit(graph["entry"])
+
+
+def permits_graph(graph):
+    try:
+        bound = arch.extra_turns(graph)
+    except ValueError:
+        return [False] * 4
+    return [bound <= grant <= arch.MAX_EXTRA for grant in range(4)]
 
 
 def samples():
@@ -203,20 +286,22 @@ def main():
         # Clean operator state before sampling the watch process.
         monitor = TestMonitor(Path(directory) / "watch")
         watches, permits = zip(*(monitor.watch(**params) for params in samples()))
-    data = json.dumps(dict(checks=checks, watches=watches)) + "\n"
+    graphs = list(session_graphs())
+    data = json.dumps(dict(checks=checks, watches=watches, programs=list(map(unfold, graphs)))) + "\n"
     result = subprocess.run(["lean", "-DwarningAsError=true", "--run", "FactorySafety.lean"],
                             cwd=ROOT / "lean", text=True, input=data,
                             stdout=subprocess.PIPE, timeout=120)
     if result.returncode:
         raise RuntimeError(result.stdout)
-    expected, deadlines = json.loads(result.stdout)
+    expected, (deadlines, admissions) = json.loads(result.stdout)
     compare("check", checks, verdicts, expected)
+    compare("Pi session", graphs, list(map(permits_graph, graphs)), admissions)
     if len(watches) != len(deadlines):
         raise RuntimeError("wrong number of Lean deadlines")
     compare("watch", watches, permits,
             [("allow" if end > w["now"] else "blocked", end) for end, w in zip(deadlines, watches)])
     print(f"Lean proofs passed. Monitor conformance: {len(checks)} candidates, "
-          f"{len(watches)} supervised checkpoints.")
+          f"{len(watches)} supervised checkpoints. Pi: {len(graphs)} graphs × 4 budgets.")
 
 
 if __name__ == "__main__":
