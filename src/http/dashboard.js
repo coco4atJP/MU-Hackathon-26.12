@@ -781,7 +781,7 @@
     try {
       const response = await fetch("/api/operator-requests", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Factory-Request": "1" },
         body: JSON.stringify(requestPending),
       });
       if (!response.ok) {

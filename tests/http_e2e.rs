@@ -424,7 +424,34 @@ demo.setup(Path(sys.argv[1]))
     let mut invalid = input.clone();
     invalid["code"] = json!("not-configured");
     assert_eq!(post(Some(&origin), &invalid).0, 422);
-    let result = post(Some(&origin), &input);
+    let local_host = format!("127.0.0.1:{}", dash.1);
+    let referer = format!("{origin}/");
+    let fallback = |origin, referer: &str, site| {
+        send_request(
+            dash.1,
+            "POST",
+            api,
+            &local_host,
+            &[
+                ("Sec-Fetch-Site", site),
+                ("Referer", referer),
+                ("X-Factory-Request", "1"),
+            ],
+            origin,
+            &input.to_string(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        fallback(None, "https://outside.invalid/", "same-origin").0,
+        403
+    );
+    assert_eq!(fallback(None, &referer, "cross-site").0, 403);
+    assert_eq!(
+        fallback(Some("https://outside.invalid"), &referer, "same-origin").0,
+        403
+    );
+    let result = fallback(None, &referer, "same-origin");
     assert_eq!(result.0, 202);
     let id = serde_json::from_str::<Value>(&result.1).unwrap()["id"].clone();
     assert_eq!(result, post(Some(&origin), &input));

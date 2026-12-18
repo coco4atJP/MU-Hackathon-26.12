@@ -1199,8 +1199,18 @@ fn operator_requests(
             Err(_) => (503, failure("unavailable")),
         },
         Method::Post => {
-            let origin_ok =
-                unique_header(&request, "Origin") == Some(format!("http://{host}").as_str());
+            let origin = format!("http://{host}");
+            // Some browsers omit Origin on a same-origin JSON fetch. Only
+            // accept an origin-less request when browser-supplied fetch
+            // metadata and referrer both agree, with a non-simple header.
+            let origin_ok = if request.headers().iter().any(|h| h.field.equiv("Origin")) {
+                unique_header(&request, "Origin") == Some(origin.as_str())
+            } else {
+                unique_header(&request, "Sec-Fetch-Site") == Some("same-origin")
+                    && unique_header(&request, "Referer")
+                        .is_some_and(|r| r.starts_with(&format!("{origin}/")))
+                    && unique_header(&request, "X-Factory-Request") == Some("1")
+            };
             let size_ok = unique_header(&request, "Content-Length")
                 .and_then(|value| value.parse::<usize>().ok())
                 .is_some_and(|size| {
