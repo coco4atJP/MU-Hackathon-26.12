@@ -441,7 +441,81 @@ fn snapshot_with_report(
     s["events"] = json!(events);
     s["issue_items"] = json!(items);
     s["next"] = json!(next);
+    s["dialogue"] = core::dialogue::snapshot(&t)?;
     Ok((s, report))
+}
+
+fn handle_dialogue(mut request: Request, path: &Path, host: &str) {
+    let failure = |message: &str| json!({"ok": false, "error": message}).to_string();
+    let origin_ok =
+        unique_header(&request, "Origin").is_some_and(|origin| origin == format!("http://{host}"));
+    let valid_length = unique_header(&request, "Content-Length")
+        .and_then(|n| n.parse::<usize>().ok())
+        .is_some_and(|n| (1..=8192).contains(&n) && request.body_length() == Some(n));
+    let content_type_ok = unique_header(&request, "Content-Type").is_some_and(|value| {
+        value
+            .split(';')
+            .next()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+    });
+    if !origin_ok {
+        reply(request, 403, "application/json", failure("Forbidden"));
+        return;
+    }
+    if !valid_length {
+        reply(
+            request,
+            413,
+            "application/json",
+            failure("Invalid dialogue request size"),
+        );
+        return;
+    }
+    if !content_type_ok {
+        reply(
+            request,
+            415,
+            "application/json",
+            failure("Expected application/json"),
+        );
+        return;
+    }
+    let action: core::dialogue::DialogueAction = match core::read_json(request.as_reader(), 8192) {
+        Ok(action) => action,
+        Err(_) => {
+            reply(
+                request,
+                400,
+                "application/json",
+                failure("Invalid dialogue request"),
+            );
+            return;
+        }
+    };
+    let result = core::db(path).and_then(|mut c| core::dialogue::apply(&mut c, action));
+    match result {
+        Ok(dialogue) => reply(
+            request,
+            200,
+            "application/json",
+            json!({"ok": true, "dialogue": dialogue}).to_string(),
+        ),
+        Err(error) if error.downcast_ref::<rusqlite::Error>().is_some() => {
+            eprintln!("dialogue unavailable: {error:#}");
+            reply(
+                request,
+                503,
+                "application/json",
+                failure("Dialogue is temporarily unavailable"),
+            );
+        }
+        Err(_) => reply(
+            request,
+            422,
+            "application/json",
+            failure("入力内容を確認してください"),
+        ),
+    }
 }
 mod dashboard;
 pub use dashboard::dashboard;

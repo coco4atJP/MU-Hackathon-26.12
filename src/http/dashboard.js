@@ -1,6 +1,11 @@
 (() => {
   const SVG_NS = "http://www.w3.org/2000/svg";
   const CHEERS = ["ヨシ!", "確認中!", "おまかせ!"];
+  const STANCE_LABELS = { agree: "合意", hold: "保留", review: "見直したい" };
+  const DIALOGUE_INTRO =
+    "工場の判断を、記録に沿って説明します。長期目標や、いま確認していることを聞いてください。";
+  const DIALOGUE_DEFAULT_STATUS =
+    "記録にある事実だけを根拠に答えます。監視・承認・実行の権限は持ちません。";
 
   const state = {
     tab: document.documentElement.dataset.lan === "true" ? "rsi" : "issues",
@@ -13,6 +18,15 @@
     loading: false,
     cheerIdx: 0,
     happyTimer: null,
+    dialogue: null,
+    dialogueSignature: null,
+    dialogueChangedAt: 0,
+    dialogueLastMessageKey: null,
+    dialogueAgendaId: null,
+    dialogueBusy: false,
+    dialogueInitialized: false,
+    dialogueNoticeTimer: null,
+    goalBusy: false,
   };
 
   const root = document.documentElement;
@@ -38,6 +52,665 @@
     if (typeof iso !== "string" || !iso) return "—";
     const match = iso.match(/T(\d{2}:\d{2}:\d{2})/);
     return match ? match[1] : iso;
+  }
+
+  function formatMessageTime(iso) {
+    if (!iso) return "";
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "";
+    try {
+      return new Intl.DateTimeFormat("ja-JP", {
+        hour: "2-digit",
+        minute: "2-digit",
+      }).format(date);
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function formatGoalOrigin(goal) {
+    if (goal && goal.origin === "human") {
+      const at = formatMessageTime(goal.updated_at);
+      return at ? `あなたが設定 · ${at}` : "あなたが設定";
+    }
+    return "初期方針 — README より";
+  }
+
+  function makeDialogueNode(tag, className = "", text = undefined) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  function setDialogueStatus(text, kind = "") {
+    const el = $("dialogue-status");
+    if (!el) return;
+    el.classList.toggle("is-error", kind === "error");
+    el.classList.toggle("is-ok", kind === "ok");
+    el.textContent = text;
+    if (state.dialogueNoticeTimer !== null) {
+      clearTimeout(state.dialogueNoticeTimer);
+      state.dialogueNoticeTimer = null;
+    }
+    if (text !== DIALOGUE_DEFAULT_STATUS && kind !== "error") {
+      state.dialogueNoticeTimer = setTimeout(() => {
+        setDialogueStatus(DIALOGUE_DEFAULT_STATUS);
+      }, 4500);
+    }
+  }
+
+  function syncDialogueEntry() {
+    if (isLan) return;
+    const count = Number(state.dialogue && state.dialogue.pending_count) || 0;
+    const badge = $("dialogue-cta-count");
+    if (badge) {
+      badge.textContent = String(count);
+      badge.hidden = count <= 0;
+    }
+    const open = $("dialogue-open-btn");
+    if (open) {
+      open.setAttribute(
+        "aria-label",
+        count > 0 ? `Factoryと対話（確認待ち ${count} 件）` : "Factoryと対話"
+      );
+    }
+  }
+
+  function syncDialogueBusy() {
+    const busy = state.dialogueBusy;
+    const send = $("dialogue-send");
+    if (send) send.disabled = busy;
+    const edit = $("goal-edit-btn");
+    if (edit) edit.disabled = busy;
+    for (const btn of document.querySelectorAll(".stance-btn")) {
+      btn.disabled = busy;
+    }
+  }
+
+  function setGoalBusy(busy) {
+    state.goalBusy = busy;
+    for (const id of ["goal-save-btn", "goal-cancel-btn", "goal-close-btn"]) {
+      const el = $(id);
+      if (el) el.disabled = busy;
+    }
+    const save = $("goal-save-btn");
+    if (save) save.textContent = busy ? "保存しています…" : "この方針を保存";
+  }
+
+  function setGoalError(message) {
+    const el = $("goal-form-error");
+    if (!el) return;
+    el.hidden = !message;
+    el.textContent = message || "";
+  }
+
+  function buildDialogueMessage(role, body, at, pending = false) {
+    const isHuman = role === "human";
+    const wrap = makeDialogueNode("div", "message");
+    wrap.classList.toggle("is-human", isHuman);
+    wrap.classList.toggle("is-pending", pending);
+
+    const meta = makeDialogueNode("div", "msg-meta");
+    const avatar = makeDialogueNode("span", "msg-avatar", isHuman ? "あ" : "F");
+    avatar.setAttribute("aria-hidden", "true");
+    const label = makeDialogueNode("span", "", isHuman ? "あなた" : "FACTORY");
+    meta.append(avatar, label);
+    if (at) {
+      const time = document.createElement("time");
+      time.className = "msg-time";
+      time.dateTime = at;
+      time.textContent = formatMessageTime(at);
+      meta.appendChild(time);
+    }
+
+    const bubble = makeDialogueNode("div", "msg-bubble", body);
+    wrap.append(meta, bubble);
+    return wrap;
+  }
+
+  function buildDecisionCard(agenda, index, dialogue) {
+    const brief = agenda[index] || {};
+    const category = [
+      "pending",
+      "applied",
+      "stopped",
+      "recorded",
+      "superseded",
+      "reverted",
+    ].includes(brief.category)
+      ? brief.category
+      : "recorded";
+    const card = makeDialogueNode("section", "decision-card");
+    card.dataset.state = category;
+    card.dataset.agendaId = brief.id || "";
+    card.setAttribute("aria-label", `いまの判断: ${brief.title || "—"}`);
+
+    const top = makeDialogueNode("div", "decision-top");
+    top.appendChild(
+      makeDialogueNode(
+        "span",
+        "decision-index",
+        agenda.length > 1 ? `DECISION BRIEF · ${index + 1}/${agenda.length}` : "DECISION BRIEF"
+      )
+    );
+    if (agenda.length > 1) {
+      const nav = makeDialogueNode("div", "decision-nav");
+      const previous = makeDialogueNode("button", "", "‹");
+      previous.type = "button";
+      previous.dataset.agendaStep = "-1";
+      previous.setAttribute("aria-label", "前の判断");
+      const next = makeDialogueNode("button", "", "›");
+      next.type = "button";
+      next.dataset.agendaStep = "1";
+      next.setAttribute("aria-label", "次の判断");
+      nav.append(previous, next);
+      top.appendChild(nav);
+    }
+    const status = makeDialogueNode("span", "decision-status", brief.status_label || "記録あり");
+    status.dataset.state = category;
+    top.appendChild(status);
+    card.appendChild(top);
+
+    card.appendChild(makeDialogueNode("h3", "decision-title", brief.title || "—"));
+    if (brief.change) {
+      card.appendChild(makeDialogueNode("p", "decision-change", brief.change));
+    }
+    const why = makeDialogueNode(
+      "p",
+      "decision-why",
+      `${brief.assessment || "評価の要約はまだありません"}。長期目標では「${brief.goal_link || "—"}」につながる仮説です。`
+    );
+    card.appendChild(why);
+
+    const details = document.createElement("details");
+    details.className = "decision-details";
+    const summary = document.createElement("summary");
+    summary.textContent = "根拠と限界を見る";
+    details.appendChild(summary);
+    if (Array.isArray(brief.evidence) && brief.evidence.length > 0) {
+      const list = document.createElement("ul");
+      for (const item of brief.evidence) {
+        list.appendChild(makeDialogueNode("li", "", String(item)));
+      }
+      details.appendChild(list);
+    }
+    details.appendChild(
+      makeDialogueNode("p", "", brief.limits || "根拠の限界はまだ記録されていません。")
+    );
+    card.appendChild(details);
+
+    const actions = makeDialogueNode("div", "decision-actions");
+    actions.setAttribute("role", "group");
+    actions.setAttribute("aria-label", "この判断への受け止め");
+    const alignment = (Array.isArray(dialogue.alignments) ? dialogue.alignments : []).find(
+      (item) => item && item.subject === brief.id
+    );
+    for (const [choice, label] of Object.entries(STANCE_LABELS)) {
+      const btn = makeDialogueNode("button", "stance-btn", label);
+      btn.type = "button";
+      btn.dataset.align = choice;
+      btn.dataset.choice = choice;
+      btn.dataset.subject = brief.id || "";
+      const selected = Boolean(alignment && alignment.choice === choice);
+      btn.classList.toggle("is-selected", selected);
+      btn.setAttribute("aria-pressed", selected ? "true" : "false");
+      btn.disabled = state.dialogueBusy;
+      actions.appendChild(btn);
+    }
+    card.appendChild(actions);
+
+    const saved = makeDialogueNode("p", "decision-saved");
+    if (alignment) {
+      const when = formatMessageTime(alignment.at);
+      saved.append(
+        document.createTextNode("あなたの記録: "),
+        makeDialogueNode("strong", "", STANCE_LABELS[alignment.choice] || alignment.choice)
+      );
+      if (when) saved.append(document.createTextNode(` · ${when}`));
+    } else {
+      saved.textContent = "あなたの受け止めは、まだ記録されていません。";
+    }
+    card.appendChild(saved);
+    card.appendChild(
+      makeDialogueNode(
+        "p",
+        "decision-note",
+        "この記録は、承認・停止・マージを実行する権限ではありません。既存の制御ファイルも変更しません。"
+      )
+    );
+    return card;
+  }
+
+  function syncGoalMore(reset = false) {
+    const text = $("goal-text");
+    const btn = $("goal-more-btn");
+    if (!text || !btn) return;
+    if (reset) {
+      text.classList.remove("is-expanded");
+      btn.setAttribute("aria-expanded", "false");
+      btn.textContent = "全文を見る";
+    }
+    const expanded = text.classList.contains("is-expanded");
+    if (expanded) {
+      btn.hidden = false;
+      btn.setAttribute("aria-expanded", "true");
+      btn.textContent = "折りたたむ";
+    } else {
+      btn.hidden = text.scrollHeight <= text.clientHeight + 1;
+      btn.setAttribute("aria-expanded", "false");
+      btn.textContent = "全文を見る";
+    }
+  }
+
+  function toggleGoalMore() {
+    const text = $("goal-text");
+    const btn = $("goal-more-btn");
+    if (!text || !btn) return;
+    text.classList.toggle("is-expanded");
+    syncGoalMore(false);
+  }
+
+  function renderDialogue(dialogue, options = {}) {
+    const thread = $("dialogue-thread");
+    if (!thread || !dialogue || typeof dialogue !== "object") return;
+    const signature = JSON.stringify(dialogue);
+    if (!options.force && state.dialogueSignature === signature) {
+      state.dialogue = dialogue;
+      syncDialogueEntry();
+      return;
+    }
+    const firstRender = !state.dialogueInitialized;
+    const previousScroll = thread.scrollTop;
+    const wasNearBottom =
+      thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
+    const active = document.activeElement;
+    let focusSelector = null;
+    if (active instanceof HTMLElement && thread.contains(active)) {
+      if (active.dataset.align && active.dataset.subject) {
+        focusSelector = `.stance-btn[data-subject="${active.dataset.subject}"][data-align="${active.dataset.align}"]`;
+      } else if (active.dataset.agendaStep) {
+        focusSelector = `[data-agenda-step="${active.dataset.agendaStep}"]`;
+      }
+    }
+    state.dialogue = dialogue;
+    state.dialogueSignature = signature;
+    state.dialogueChangedAt = Date.now();
+
+    const goal = dialogue.goal && typeof dialogue.goal === "object" ? dialogue.goal : {};
+    const goalText = $("goal-text");
+    if (goalText) {
+      goalText.textContent = goal.long_term_goal || "—";
+      goalText.title = goal.long_term_goal || "";
+      syncGoalMore(true);
+    }
+    const goalWhy = $("goal-why");
+    if (goalWhy) goalWhy.textContent = goal.why || "—";
+    const goalGuardrails = $("goal-guardrails");
+    if (goalGuardrails) goalGuardrails.textContent = goal.guardrails || "—";
+    const goalOrigin = $("goal-origin");
+    if (goalOrigin) goalOrigin.textContent = formatGoalOrigin(goal);
+
+    const agenda = Array.isArray(dialogue.agenda) ? dialogue.agenda : [];
+    let index = agenda.findIndex((item) => item && item.id === state.dialogueAgendaId);
+    if (index < 0) index = 0;
+    state.dialogueAgendaId = agenda[index] ? agenda[index].id : null;
+
+    thread.replaceChildren();
+    const messages = Array.isArray(dialogue.messages) ? dialogue.messages : [];
+    const lastMessage = messages.length ? messages[messages.length - 1] : null;
+    const lastMessageKey = lastMessage
+      ? `${messages.length}:${lastMessage.role}:${lastMessage.at || ""}:${String(lastMessage.body || "").slice(0, 48)}`
+      : "";
+    const announceReply =
+      state.dialogueInitialized &&
+      Boolean(state.dialogueLastMessageKey) &&
+      lastMessage &&
+      lastMessage.role === "factory" &&
+      lastMessageKey !== state.dialogueLastMessageKey;
+    state.dialogueLastMessageKey = lastMessageKey;
+    if (messages.length === 0) {
+      thread.appendChild(buildDialogueMessage("factory", DIALOGUE_INTRO, ""));
+    } else {
+      for (const message of messages) {
+        if (!message || (message.role !== "human" && message.role !== "factory")) continue;
+        thread.appendChild(
+          buildDialogueMessage(message.role, String(message.body || ""), message.at)
+        );
+      }
+    }
+    if (agenda.length === 0) {
+      const empty = makeDialogueNode("div", "dialogue-empty");
+      empty.append(
+        makeDialogueNode("strong", "", "いま確認を待つ判断はありません"),
+        document.createTextNode(
+          "次の改善提案が届くと、ここに理由と根拠が並びます。長期目標はいつでも編集できます。"
+        )
+      );
+      thread.appendChild(empty);
+    } else {
+      thread.appendChild(buildDecisionCard(agenda, index, dialogue));
+    }
+    if (announceReply) {
+      const announcer = $("dialogue-announcer");
+      if (announcer) announcer.textContent = `Factory: ${lastMessage.body}`;
+    }
+    if (focusSelector) {
+      const restored = thread.querySelector(focusSelector);
+      if (restored) restored.focus({ preventScroll: true });
+    }
+
+    if (options.forceScroll || firstRender || wasNearBottom) {
+      thread.scrollTop = thread.scrollHeight;
+    } else {
+      thread.scrollTop = previousScroll;
+    }
+    state.dialogueInitialized = true;
+    syncDialogueEntry();
+    syncDialogueBusy();
+  }
+
+  async function postDialogue(payload) {
+    const res = await fetch("/api/dialogue", {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = null;
+    }
+    if (!res.ok || !data || !data.dialogue) {
+      const error = new Error("dialogue request failed");
+      error.status = res.status;
+      throw error;
+    }
+    return data.dialogue;
+  }
+
+  function autoGrowDialogueInput() {
+    const input = $("dialogue-input");
+    if (!input) return;
+    input.style.height = "auto";
+    input.style.height = `${Math.min(input.scrollHeight, 96)}px`;
+  }
+
+  function scrollDialogueToBottom() {
+    const thread = $("dialogue-thread");
+    if (thread) thread.scrollTop = thread.scrollHeight;
+  }
+
+  function openDialogue() {
+    const drawer = $("dialogue-drawer");
+    if (!drawer) return;
+    if (!drawer.open) {
+      try {
+        drawer.showModal();
+      } catch (_) {
+        drawer.setAttribute("open", "");
+      }
+    }
+    if (window.location.hash !== "#dialogue") {
+      history.replaceState(
+        null,
+        "",
+        `${window.location.pathname}${window.location.search}#dialogue`
+      );
+    }
+    requestAnimationFrame(() => {
+      syncGoalMore(false);
+      scrollDialogueToBottom();
+      const input = $("dialogue-input");
+      if (input && !state.dialogueBusy) input.focus({ preventScroll: true });
+    });
+  }
+
+  function closeDialogue() {
+    const drawer = $("dialogue-drawer");
+    if (drawer && drawer.open) {
+      if (typeof drawer.close === "function") drawer.close();
+      else drawer.removeAttribute("open");
+    }
+  }
+
+  async function sendDialogueMessage(rawText) {
+    if (state.dialogueBusy || state.goalBusy) return;
+    const input = $("dialogue-input");
+    const fromComposer = typeof rawText !== "string";
+    const text = String(fromComposer ? (input ? input.value : "") : rawText).trim();
+    if (!text) return;
+    state.dialogueBusy = true;
+    syncDialogueBusy();
+    setDialogueStatus("Factoryが記録を確認しています…");
+    const thread = $("dialogue-thread");
+    if (thread) {
+      for (const placeholder of thread.querySelectorAll(".dialogue-placeholder")) {
+        placeholder.remove();
+      }
+      thread.append(
+        buildDialogueMessage("human", text, ""),
+        buildDialogueMessage("factory", "記録を確認しています", "", true)
+      );
+      thread.scrollTop = thread.scrollHeight;
+    }
+    if (input && fromComposer) {
+      input.value = "";
+      input.style.height = "auto";
+    }
+    try {
+      const dialogue = await postDialogue({ action: "ask", message: text });
+      state.dialogueBusy = false;
+      renderDialogue(dialogue, { forceScroll: true });
+      setDialogueStatus("応答を記録しました。", "ok");
+      if (input && !state.dialogueBusy) input.focus({ preventScroll: true });
+    } catch (_) {
+      state.dialogueBusy = false;
+      renderDialogue(state.dialogue, { force: true, forceScroll: true });
+      if (input && fromComposer) {
+        if (!input.value) input.value = text;
+        autoGrowDialogueInput();
+        input.focus({ preventScroll: true });
+      }
+      setDialogueStatus("送信できませんでした。記録は変更されていません。", "error");
+    } finally {
+      syncDialogueBusy();
+    }
+  }
+
+  async function alignDecision(subject, choice) {
+    if (state.dialogueBusy || state.goalBusy || !subject || !choice) return;
+    state.dialogueBusy = true;
+    syncDialogueBusy();
+    setDialogueStatus("受け止めを記録しています…");
+    try {
+      const dialogue = await postDialogue({ action: "align", subject, choice });
+      state.dialogueBusy = false;
+      state.dialogueAgendaId = subject;
+      renderDialogue(dialogue, { forceScroll: false });
+      setDialogueStatus(`「${STANCE_LABELS[choice] || choice}」として記録しました。`, "ok");
+      const selected = document.querySelector(
+        `.stance-btn[data-subject="${subject}"][data-align="${choice}"]`
+      );
+      if (selected) selected.focus({ preventScroll: true });
+    } catch (_) {
+      state.dialogueBusy = false;
+      setDialogueStatus("記録できませんでした。入力と記録は変わっていません。", "error");
+    } finally {
+      syncDialogueBusy();
+    }
+  }
+
+  function openGoalDialog() {
+    const dialog = $("goal-dialog");
+    if (!dialog || dialog.open || !state.dialogue || state.dialogueBusy) return;
+    const goal = state.dialogue.goal || {};
+    $("goal-input").value = goal.long_term_goal || "";
+    $("goal-why-input").value = goal.why || "";
+    $("goal-guardrails-input").value = goal.guardrails || "";
+    setGoalError("");
+    setGoalBusy(false);
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+    $("goal-input").focus();
+  }
+
+  async function saveGoal(event) {
+    event.preventDefault();
+    if (state.goalBusy) return;
+    const values = {
+      long_term_goal: $("goal-input").value.trim(),
+      why: $("goal-why-input").value.trim(),
+      guardrails: $("goal-guardrails-input").value.trim(),
+    };
+    if (!values.long_term_goal || !values.why || !values.guardrails) {
+      setGoalError("3つとも入力してください。空にはできません。");
+      return;
+    }
+    if (
+      Array.from(values.long_term_goal).length > 240 ||
+      Array.from(values.why).length > 360 ||
+      Array.from(values.guardrails).length > 400
+    ) {
+      setGoalError("入力が長すぎます。文字数の上限を確認してください。");
+      return;
+    }
+    setGoalError("");
+    setGoalBusy(true);
+    try {
+      const dialogue = await postDialogue({ action: "save_goal", ...values });
+      setGoalBusy(false);
+      renderDialogue(dialogue, { forceScroll: false });
+      const dialog = $("goal-dialog");
+      if (dialog) {
+        if (typeof dialog.close === "function") dialog.close();
+        else dialog.removeAttribute("open");
+      }
+      setDialogueStatus("長期目標を更新しました。", "ok");
+    } catch (_) {
+      setGoalBusy(false);
+      setGoalError("保存できませんでした。記録は変更されていません。");
+    }
+  }
+
+  function setupDialogue() {
+    const drawer = $("dialogue-drawer");
+    if (!drawer || isLan) return;
+    let initial = null;
+    try {
+      initial = JSON.parse(drawer.dataset.initial || "null");
+    } catch (_) {
+      initial = null;
+    }
+    delete drawer.dataset.initial;
+    if (initial) renderDialogue(initial, { force: true, forceScroll: true });
+
+    const openBtn = $("dialogue-open-btn");
+    if (openBtn) openBtn.addEventListener("click", openDialogue);
+    const closeBtn = $("dialogue-close-btn");
+    if (closeBtn) closeBtn.addEventListener("click", closeDialogue);
+    drawer.addEventListener("click", (event) => {
+      if (event.target === drawer) closeDialogue();
+    });
+    drawer.addEventListener("close", () => {
+      if (window.location.hash === "#dialogue") {
+        history.replaceState(null, "", window.location.pathname + window.location.search);
+      }
+    });
+
+    const suggestions = $("dialogue-suggestions");
+    if (suggestions) {
+      suggestions.addEventListener("click", (event) => {
+        const target = event.target instanceof Element ? event.target.closest("[data-prompt]") : null;
+        if (!target) return;
+        sendDialogueMessage(target.dataset.prompt || "");
+      });
+    }
+
+    const form = $("dialogue-form");
+    if (form) {
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        sendDialogueMessage();
+      });
+    }
+    const input = $("dialogue-input");
+    if (input) {
+      input.addEventListener("input", autoGrowDialogueInput);
+      input.addEventListener("keydown", (event) => {
+        if (
+          event.key === "Enter" &&
+          !event.shiftKey &&
+          !event.isComposing &&
+          event.keyCode !== 229
+        ) {
+          event.preventDefault();
+          const composer = $("dialogue-form");
+          if (composer) composer.requestSubmit();
+        }
+      });
+    }
+
+    const thread = $("dialogue-thread");
+    if (thread) {
+      thread.addEventListener("click", (event) => {
+        const target = event.target instanceof Element ? event.target : null;
+        if (!target) return;
+        const step = target.closest("[data-agenda-step]");
+        if (step && state.dialogue) {
+          const agenda = Array.isArray(state.dialogue.agenda) ? state.dialogue.agenda : [];
+          if (agenda.length < 2) return;
+          const current = Math.max(
+            0,
+            agenda.findIndex((item) => item && item.id === state.dialogueAgendaId)
+          );
+          const nextIndex =
+            (current + Number(step.dataset.agendaStep || 0) + agenda.length) % agenda.length;
+          state.dialogueAgendaId = agenda[nextIndex].id;
+          renderDialogue(state.dialogue, { force: true, forceScroll: true });
+          return;
+        }
+        const stance = target.closest(".stance-btn[data-align]");
+        if (stance) {
+          alignDecision(stance.dataset.subject || "", stance.dataset.align || "");
+        }
+      });
+    }
+
+    const editBtn = $("goal-edit-btn");
+    if (editBtn) editBtn.addEventListener("click", openGoalDialog);
+    const moreBtn = $("goal-more-btn");
+    if (moreBtn) moreBtn.addEventListener("click", toggleGoalMore);
+    const goalDialog = $("goal-dialog");
+    const goalForm = $("goal-form");
+    if (goalForm) goalForm.addEventListener("submit", saveGoal);
+    if (goalDialog) {
+      goalDialog.addEventListener("click", (event) => {
+        if (event.target === goalDialog && !state.goalBusy && typeof goalDialog.close === "function") {
+          goalDialog.close();
+        }
+      });
+      goalDialog.addEventListener("cancel", (event) => {
+        if (state.goalBusy) event.preventDefault();
+      });
+    }
+    for (const id of ["goal-close-btn", "goal-cancel-btn"]) {
+      const btn = $(id);
+      if (btn) {
+        btn.addEventListener("click", () => {
+          if (!state.goalBusy && goalDialog) {
+            if (typeof goalDialog.close === "function") goalDialog.close();
+            else goalDialog.removeAttribute("open");
+          }
+        });
+      }
+    }
+
+    if (window.location.hash === "#dialogue") {
+      openDialogue();
+    }
   }
 
   function activeIssueCount(issues) {
@@ -608,7 +1281,7 @@
     strip.hidden = false;
   }
 
-  function applySnapshot(s) {
+  function applySnapshot(s, fetchedAt = 0) {
     const hb = s.heartbeat;
     const statusChip = $("health-rack");
     const statusLabel = $("health-label");
@@ -696,6 +1369,14 @@
         renderProcessingReport(s.processing_report);
       }
       updatePager(s.next);
+      if (
+        s.dialogue &&
+        !state.dialogueBusy &&
+        !state.goalBusy &&
+        fetchedAt >= state.dialogueChangedAt
+      ) {
+        renderDialogue(s.dialogue, { forceScroll: false });
+      }
     }
   }
 
@@ -708,9 +1389,10 @@
       const url = afterCursor
         ? `/api/status?after=${encodeURIComponent(afterCursor)}`
         : "/api/status";
+      const fetchStartedAt = Date.now();
       const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) throw new Error("snapshot unavailable");
-      applySnapshot(await res.json());
+      applySnapshot(await res.json(), fetchStartedAt);
       if (fromClick) reactMascot("更新ヨシ!", true);
     } catch (_) {
       // Preserve the dated record, but do not present an old poll as fresh.
@@ -877,6 +1559,7 @@
     renderBoard(board);
     if (board && !afterCursor) state.tab = "swarm";
   }
+  setupDialogue();
   applySimMode("after", false);
   syncAnimationToggle();
   syncAutoRefresh();

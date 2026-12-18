@@ -3,6 +3,7 @@ pub mod cycle;
 mod decision;
 mod decision_remote;
 pub mod delivery;
+pub mod dialogue;
 mod events;
 pub mod governance;
 mod inbox;
@@ -59,6 +60,7 @@ pub fn db(path: &Path) -> Result<Connection> {
         t.commit()?;
     }
     inbox::ensure_cursor_classifier(&c)?;
+    dialogue::ensure(&c)?;
     Ok(c)
 }
 

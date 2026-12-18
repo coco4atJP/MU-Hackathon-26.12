@@ -757,6 +757,129 @@ fn render_kinetic_flow_svg(out: &mut String, s: &Value, replay: &Value, lan: boo
     );
 }
 
+fn render_dialogue_drawer(out: &mut String, s: &Value) {
+    let dialogue = s
+        .get("dialogue")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| {
+            json!({
+                "goal": {
+                    "long_term_goal": "使う人が途中で作業を失わず、直した不具合がまた戻らない製品を、チームが学び続けてつくる。",
+                    "why": "件数や思いつきではなく、実際の失敗と再発から学び、次の判断に使える根拠を残すため。",
+                    "guardrails": "人の承認・予算・触れてよい範囲は代わりに書き換えない。実利用と合成ケースを混ぜず、根拠がないことは「まだ分からない」と伝える。",
+                    "origin": "default",
+                    "updated_at": null
+                },
+                "messages": [],
+                "alignments": [],
+                "agenda": [],
+                "pending_count": 0
+            })
+        });
+    let goal = &dialogue["goal"];
+    let is_human_goal = goal["origin"] == "human";
+    let _ = write!(
+        out,
+        r#"<dialog id="dialogue-drawer" class="dialogue-drawer" aria-labelledby="dialogue-title" aria-describedby="dialogue-lead" data-initial="{}">
+  <header class="dialogue-head">
+    <div class="dialogue-title-wrap">
+      <span class="dialogue-kicker"><span class="dialogue-live" aria-hidden="true"></span>FACTORY DIALOGUE <span class="dialogue-local-tag">LOCAL</span></span>
+      <h2 id="dialogue-title">人と群れのすり合わせ</h2>
+      <p id="dialogue-lead">判断の理由と長期目標を確かめ、受け止めを残す。</p>
+    </div>
+    <button type="button" class="dialogue-close" id="dialogue-close-btn" aria-label="対話を閉じる">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+    </button>
+  </header>
+  <div class="dialogue-body">
+  <section class="north-star" aria-labelledby="goal-title">
+    <div class="north-star-top">
+      <div class="north-star-heading">
+        <span class="north-star-index">HUMAN MANDATE</span>
+        <h2 id="goal-title">長期目標</h2>
+      </div>
+      <button type="button" class="goal-edit" id="goal-edit-btn" aria-haspopup="dialog" aria-controls="goal-dialog">編集</button>
+    </div>
+    <p class="north-star-goal" id="goal-text">{}</p>
+    <button type="button" class="goal-more" id="goal-more-btn" aria-expanded="false" hidden>全文を見る</button>
+    <p class="north-star-origin" id="goal-origin">{}</p>
+    <details class="north-star-details">
+      <summary>なぜ・守る境界を見る</summary>
+      <dl>
+        <div><dt>なぜ</dt><dd id="goal-why">{}</dd></div>
+        <div><dt>境界</dt><dd id="goal-guardrails">{}</dd></div>
+      </dl>
+    </details>
+  </section>
+  <div class="dialogue-thread" id="dialogue-thread" role="region" aria-label="Factoryとの会話">
+    <p class="dialogue-placeholder">対話を読み込んでいます…</p>
+    <noscript><p class="dialogue-placeholder">対話には JavaScript が必要です。</p></noscript>
+  </div>
+  <p class="sr-only" id="dialogue-announcer" aria-live="polite" aria-atomic="true"></p>
+  <div class="dialogue-suggestions" id="dialogue-suggestions" aria-label="質問の候補">
+    <button type="button" class="prompt-chip" data-prompt="長期目標は？">長期目標は？</button>
+    <button type="button" class="prompt-chip" data-prompt="なぜ、この判断？">なぜ、この判断？</button>
+    <button type="button" class="prompt-chip" data-prompt="何を確認待ち？">確認待ちは？</button>
+    <button type="button" class="prompt-chip" data-prompt="根拠はどこ？">根拠は？</button>
+    <button type="button" class="prompt-chip" data-prompt="守る境界は？">境界は？</button>
+  </div>
+  <form class="dialogue-composer" id="dialogue-form" autocomplete="off">
+    <label class="sr-only" for="dialogue-input">Factoryへの問い</label>
+    <textarea id="dialogue-input" rows="1" maxlength="500" placeholder="Factoryに聞く…" enterkeyhint="send"></textarea>
+    <button type="submit" class="dialogue-send" id="dialogue-send" aria-label="送信する">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h13"/><path d="m12 5 7 7-7 7"/></svg>
+    </button>
+  </form>
+  <p class="dialogue-footnote" id="dialogue-status" role="status">記録にある事実だけを根拠に答えます。監視・承認・実行の権限は持ちません。</p>
+  </div>
+</dialog>"#,
+        escape(&dialogue.to_string()),
+        escape(goal["long_term_goal"].as_str().unwrap_or("—")),
+        if is_human_goal {
+            "あなたが設定"
+        } else {
+            "初期方針 — README より"
+        },
+        escape(goal["why"].as_str().unwrap_or("—")),
+        escape(goal["guardrails"].as_str().unwrap_or("—")),
+    );
+}
+
+fn render_goal_dialog(out: &mut String) {
+    out.push_str(
+        r#"<dialog id="goal-dialog" class="goal-dialog" aria-labelledby="goal-dialog-title">
+  <form id="goal-form" novalidate>
+    <div class="goal-dialog-head">
+      <div>
+        <span class="north-star-index">HUMAN MANDATE</span>
+        <h2 id="goal-dialog-title">長期目標を書き換える</h2>
+      </div>
+      <button type="button" class="goal-dialog-close" id="goal-close-btn" aria-label="閉じる">×</button>
+    </div>
+    <p class="goal-dialog-lead">人が決めるのは、目指すもの・その理由・触れてよい範囲です。ここでの変更は承認や予算の設定、実行中のサイクルを自動では書き換えません。</p>
+    <label class="goal-field" for="goal-input">
+      <span>長期目標 <small>何を届けたいか</small></span>
+      <textarea id="goal-input" maxlength="240" rows="3" required></textarea>
+    </label>
+    <label class="goal-field" for="goal-why-input">
+      <span>なぜ大切か <small>判断に迷ったときの戻り先</small></span>
+      <textarea id="goal-why-input" maxlength="360" rows="3" required></textarea>
+    </label>
+    <label class="goal-field" for="goal-guardrails-input">
+      <span>守る境界 <small>やってはいけないこと・任せないこと</small></span>
+      <textarea id="goal-guardrails-input" maxlength="400" rows="3" required></textarea>
+    </label>
+    <p class="goal-dialog-error" id="goal-form-error" role="alert" hidden></p>
+    <div class="goal-dialog-actions">
+      <button type="button" class="goal-cancel" id="goal-cancel-btn">やめる</button>
+      <button type="submit" class="goal-save" id="goal-save-btn">この方針を保存</button>
+    </div>
+  </form>
+</dialog>"#,
+    );
+}
+
 fn render_right_rail(
     out: &mut String,
     s: &Value,
@@ -782,10 +905,17 @@ fn render_right_rail(
     out.push_str(r#"<aside class="rail-column" aria-label="コンパニオン＆詳細インスペクター">"#);
     render_crt_mascot(out, mascot_say);
 
-    out.push_str(
+    let inspector_mode = if lan {
+        "PROXY / READ ONLY"
+    } else {
+        "LOCAL / 対話可"
+    };
+    let _ = write!(
+        out,
         r#"<section class="inspector" aria-label="コンテキストインスペクター">
   <div class="inspector-top">
-    <h2 class="inspector-heading">STATION INSPECTOR</h2>"#,
+    <h2 class="inspector-heading">STATION INSPECTOR</h2>
+    <span class="inspector-mode">{inspector_mode}</span>"#,
     );
     out.push_str(
         r#"</div>
@@ -1114,7 +1244,7 @@ fn render(
     let scope_badge = if lan {
         "プロキシ / 集計のみ · 読み取り専用"
     } else {
-        "ローカル / 詳細 · 読み取り専用"
+        "ローカル / 対話と観測"
     };
     let cursor = if after.is_empty() {
         "/".into()
@@ -1122,6 +1252,15 @@ fn render(
         format!("/?after={}", escape(after))
     };
     let policy_str = esc(&s["policy"]);
+    let dialogue_launcher = if lan {
+        String::new()
+    } else {
+        let pending = s["dialogue"]["pending_count"].as_u64().unwrap_or(0);
+        let hidden = if pending > 0 { "" } else { " hidden" };
+        format!(
+            r#"<button type="button" class="dialogue-cta" id="dialogue-open-btn" aria-haspopup="dialog" aria-controls="dialogue-drawer" title="長期目標と判断の理由を確かめる"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5.5h14v10H9l-4 3v-13Z"/><path d="M9 9h6M9 12h4"/></svg><span>Factoryと対話</span><span class="dialogue-cta-count" id="dialogue-cta-count"{hidden}>{pending}</span></button>"#
+        )
+    };
 
     let mut out = format!(
         r#"<!doctype html>
@@ -1140,6 +1279,7 @@ fn render(
         <span id="health-rack" class="status-chip {}"><span class="status-dot" aria-hidden="true"></span><span id="health-label">{}</span></span>
         <span class="rule-pill">実運用ルール <code id="active-policy">{policy_str}</code></span>
         <time id="heartbeat-time" class="clock-readout" title="{}">{}</time>
+        {dialogue_launcher}
         <button type="button" id="anim-toggle-btn" class="hw-toggle" aria-pressed="true"><span>アニメ</span><span class="t-state">ON</span></button>
         <button type="button" id="auto-toggle" class="hw-toggle" aria-pressed="true"><span>自動更新</span><span class="t-state">ON</span></button>
         <a id="refresh-btn" class="orange-cta" href="{cursor}">{ICON_REFRESH}<span>更新</span></a>
@@ -1161,6 +1301,10 @@ fn render(
     render_right_rail(&mut out, s, report, replay, lan, after);
     out.push_str("</div>");
 
+    if !lan {
+        render_dialogue_drawer(&mut out, s);
+        render_goal_dialog(&mut out);
+    }
     out.push_str(r#"<script src="/dashboard.js" defer></script></body></html>"#);
     out
 }
@@ -1182,16 +1326,22 @@ pub fn dashboard(
     let aggregate = proxy.is_some();
     eprintln!("{}", startup_banner(&host));
     for request in server.incoming_requests() {
-        let (url, after) = request
-            .url()
+        let raw_url = request.url().to_owned();
+        let (url, after) = raw_url
             .split_once("?after=")
-            .unwrap_or((request.url(), ""));
+            .unwrap_or((raw_url.as_str(), ""));
         let allowed = match &proxy {
             Some(proxy) => proxy.allows(&request, &host),
             None => unique_header(&request, "Host") == Some(host.as_str()),
         };
         if !allowed {
             reply(request, 403, "text/plain", "Forbidden".into());
+        } else if request.method() == &Method::Post {
+            if aggregate || url != "/api/dialogue" {
+                reply(request, 404, "text/plain", "Not found".into());
+            } else {
+                handle_dialogue(request, path, &host);
+            }
         } else if request.method() != &Method::Get
             || !matches!(url, "/" | "/api/status" | "/dashboard.js")
         {
@@ -1253,7 +1403,13 @@ mod tests {
         assert!(detail["issue_items"].is_array());
         let aggregate = snapshot_for(&path, "", true)?;
         assert_eq!(aggregate["policy"], core::BASE);
-        for key in ["issue_items", "feedback_ports", "events", "next"] {
+        for key in [
+            "issue_items",
+            "feedback_ports",
+            "events",
+            "next",
+            "dialogue",
+        ] {
             assert!(aggregate.get(key).is_none());
         }
         let replay = core::demo()?;
@@ -1265,7 +1421,42 @@ mod tests {
         assert!(!shown.contains("処理レポート"));
         assert!(!shown.contains("承認操作可"));
         assert!(!shown.contains("open-approval-btn"));
+        assert!(!shown.contains("HUMAN MANDATE"));
+        assert!(!shown.contains("Factoryと対話"));
         assert_eq!(snapshot_for(&path, "", true)?["policy"], core::BASE);
+        Ok(())
+    }
+
+    #[test]
+    fn dialogue_html_escapes_human_text_and_aggregate_omits_dialogue() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("factory.sqlite");
+        let mut c = core::db(&path)?;
+        let save: core::dialogue::DialogueAction = serde_json::from_value(json!({
+            "action": "save_goal",
+            "long_term_goal": "<img src=x onerror=alert(1)>",
+            "why": "理由",
+            "guardrails": "境界"
+        }))?;
+        core::dialogue::apply(&mut c, save)?;
+        let ask: core::dialogue::DialogueAction = serde_json::from_value(json!({
+            "action": "ask",
+            "message": "<script>alert('x')</script> 長期目標は？"
+        }))?;
+        core::dialogue::apply(&mut c, ask)?;
+        let state = snapshot_for(&path, "", false)?;
+        assert_eq!(state["dialogue"]["goal"]["origin"], "human");
+        let replay = core::demo()?;
+        let html = render(&state, None, &replay, false, "");
+        assert!(!html.contains("<script>alert"));
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        assert!(html.contains("&lt;script&gt;alert"));
+        let aggregate = snapshot_for(&path, "", true)?;
+        assert!(aggregate.get("dialogue").is_none());
+        let shown = render(&aggregate, None, &replay, true, "");
+        assert!(!shown.contains("HUMAN MANDATE"));
+        assert!(!shown.contains("Factoryと対話"));
         Ok(())
     }
 

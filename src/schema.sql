@@ -9,3 +9,24 @@ CREATE TABLE IF NOT EXISTS factory_issues (id TEXT PRIMARY KEY,kind TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS inbox_cursor (id INTEGER PRIMARY KEY CHECK(id=1),event_count INTEGER NOT NULL,policy TEXT NOT NULL,classifier TEXT NOT NULL DEFAULT 'abstaining-baseline-v1');
 CREATE TABLE IF NOT EXISTS swarm_board (seq INTEGER PRIMARY KEY AUTOINCREMENT,run TEXT NOT NULL,origin TEXT NOT NULL,position INTEGER NOT NULL,at TEXT NOT NULL,event TEXT NOT NULL,details TEXT NOT NULL,UNIQUE(run,origin,position));
 CREATE TABLE IF NOT EXISTS runtime_state (id INTEGER PRIMARY KEY CHECK(id=1),heartbeat REAL NOT NULL,last_dream REAL,import_errors INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS dialogue_profile (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    long_term_goal TEXT NOT NULL,
+    why TEXT NOT NULL,
+    guardrails TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dialogue_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    role TEXT NOT NULL CHECK(role IN ('human','factory')),
+    body TEXT NOT NULL,
+    at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dialogue_messages_order ON dialogue_messages(id);
+CREATE TABLE IF NOT EXISTS dialogue_alignments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject TEXT NOT NULL,
+    choice TEXT NOT NULL CHECK(choice IN ('agree','hold','review')),
+    at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dialogue_alignments_subject ON dialogue_alignments(subject,id);

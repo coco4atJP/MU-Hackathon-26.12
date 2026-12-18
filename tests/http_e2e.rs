@@ -1,3 +1,4 @@
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
@@ -239,12 +240,22 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
     assert!(!visible.to_string().contains("synthetic-private-rule"));
     assert_eq!(visible["policy"], "exact-v1");
     assert_eq!(visible["feedback_total"], 1);
+    assert_eq!(visible["dialogue"]["goal"]["origin"], "default");
+    assert!(
+        visible["dialogue"]["goal"]["long_term_goal"]
+            .as_str()
+            .unwrap()
+            .contains("直した不具合")
+    );
     assert_eq!(
         request(dash.1, "POST", "/api/status", None, "").unwrap().0,
         404
     );
     assert!(html.contains("STATION INSPECTOR"));
-    assert!(html.contains("ローカル / 詳細 · 読み取り専用"));
+    assert!(html.contains("ローカル / 対話と観測"));
+    assert!(html.contains("Factoryと対話"));
+    assert!(html.contains("HUMAN MANDATE"));
+    assert!(html.contains("id=\"dialogue-drawer\""));
     assert!(html.contains(r#"<script src="/dashboard.js" defer>"#));
     assert!(!html.contains("open-approval-btn"));
     let (code, script) = request(dash.1, "GET", "/dashboard.js", None, "").unwrap();
@@ -277,6 +288,172 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
     });
     assert_eq!(newer["events"].as_array().unwrap().len(), 1);
     assert_eq!(newer["feedback_ports"]["save"], 1);
+}
+
+#[test]
+fn dialogue_is_local_grounded_and_keeps_authority_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dialogue.sqlite3");
+    let status = Command::new(env!("CARGO_BIN_EXE_factory"))
+        .args(["--db", db.to_str().unwrap(), "report"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let digest = "a".repeat(64);
+    let evidence = "2434baa1923f3b6934246d05d50dab629d4400ebddfd6a14f621ff93b62cf6229";
+    let c = Connection::open(&db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE cycle_changes (
+            digest TEXT PRIMARY KEY, at INTEGER NOT NULL, target TEXT NOT NULL,
+            slot TEXT NOT NULL, previous TEXT NOT NULL, proposed TEXT NOT NULL,
+            evidence TEXT NOT NULL, assessment TEXT NOT NULL,
+            status TEXT NOT NULL, reason TEXT NOT NULL
+        );",
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO cycle_changes VALUES (?1,1,'swarm','editor/draft-lost','frontend',
+           'storage',?2,'{\"attempts\":1,\"fixed\":1,\"regressions\":0}',
+           'needs-approval','operator-review')",
+        rusqlite::params![digest, evidence],
+    )
+    .unwrap();
+
+    let dash = Service::start(&db, &["dashboard"], true);
+    let base = format!("http://127.0.0.1:{}", dash.1);
+    let state = eventually(|| {
+        let (code, raw) = request(dash.1, "GET", "/api/status", None, "")?;
+        (code == 200)
+            .then(|| serde_json::from_str::<Value>(&raw).ok())
+            .flatten()
+            .filter(|s| s["dialogue"]["agenda"][0]["id"] == digest)
+    });
+    assert_eq!(state["dialogue"]["pending_count"], 1);
+    assert_eq!(state["dialogue"]["goal"]["origin"], "default");
+    assert_eq!(state["dialogue"]["agenda"][0]["category"], "pending");
+    let html = request(dash.1, "GET", "/", None, "").unwrap().1;
+    assert!(html.contains("Factoryと対話"));
+    assert!(html.contains("HUMAN MANDATE"));
+    assert!(html.contains("長期目標を書き換える"));
+    assert!(html.contains("ローカル / 対話と観測"));
+    assert!(!html.contains("open-approval-btn"));
+
+    let ask = json!({"action":"ask","message":"なぜ、この判断？"}).to_string();
+    assert_eq!(
+        request(dash.1, "POST", "/api/dialogue", None, &ask)
+            .unwrap()
+            .0,
+        403
+    );
+    assert_eq!(
+        request(
+            dash.1,
+            "POST",
+            "/api/dialogue",
+            Some("https://outside.invalid"),
+            &ask
+        )
+        .unwrap()
+        .0,
+        403
+    );
+    let (code, raw) = request(dash.1, "POST", "/api/dialogue", Some(&base), &ask).unwrap();
+    assert_eq!(code, 200);
+    let reply: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(reply["ok"], true);
+    let messages = reply["dialogue"]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    let answer = messages[1]["body"].as_str().unwrap();
+    assert!(answer.contains("固定評価で改善 1 件"));
+    assert!(answer.contains("人の確認待ち"));
+    assert!(answer.contains("既存の制御ディレクトリ"));
+
+    let save = json!({
+        "action":"save_goal",
+        "long_term_goal":"使う人が作業を失わない",
+        "why":"再発を止めるため",
+        "guardrails":"人の承認は変えない"
+    })
+    .to_string();
+    let (code, raw) = request(dash.1, "POST", "/api/dialogue", Some(&base), &save).unwrap();
+    assert_eq!(code, 200);
+    let saved: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(saved["dialogue"]["goal"]["origin"], "human");
+    assert_eq!(
+        saved["dialogue"]["goal"]["long_term_goal"],
+        "使う人が作業を失わない"
+    );
+
+    let align = json!({"action":"align","subject":digest,"choice":"hold"}).to_string();
+    let (code, raw) = request(dash.1, "POST", "/api/dialogue", Some(&base), &align).unwrap();
+    assert_eq!(code, 200);
+    let aligned: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(aligned["dialogue"]["alignments"][0]["choice"], "hold");
+    let after = request(dash.1, "GET", "/api/status", None, "").unwrap().1;
+    let after: Value = serde_json::from_str(&after).unwrap();
+    assert_eq!(after["dialogue"]["goal"]["origin"], "human");
+    assert_eq!(after["dialogue"]["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(after["dialogue"]["alignments"][0]["choice"], "hold");
+
+    let wrong_choice = json!({"action":"align","subject":digest,"choice":"veto"}).to_string();
+    assert_eq!(
+        request(dash.1, "POST", "/api/dialogue", Some(&base), &wrong_choice)
+            .unwrap()
+            .0,
+        422
+    );
+    let unknown_subject =
+        json!({"action":"align","subject":"not-a-digest","choice":"agree"}).to_string();
+    assert_eq!(
+        request(
+            dash.1,
+            "POST",
+            "/api/dialogue",
+            Some(&base),
+            &unknown_subject
+        )
+        .unwrap()
+        .0,
+        422
+    );
+    let empty_goal =
+        json!({"action":"save_goal","long_term_goal":"","why":"x","guardrails":"y"}).to_string();
+    assert_eq!(
+        request(dash.1, "POST", "/api/dialogue", Some(&base), &empty_goal)
+            .unwrap()
+            .0,
+        422
+    );
+    assert_eq!(
+        request(dash.1, "POST", "/api/dialogue", Some(&base), "{")
+            .unwrap()
+            .0,
+        400
+    );
+    let oversized = json!({"action":"ask","message":"a".repeat(8192)}).to_string();
+    assert_eq!(
+        request(dash.1, "POST", "/api/dialogue", Some(&base), &oversized)
+            .unwrap()
+            .0,
+        413
+    );
+    let host = format!("127.0.0.1:{}", dash.1);
+    assert_eq!(
+        send_request(
+            dash.1,
+            "POST",
+            "/api/dialogue",
+            &host,
+            &[("Content-Type", "text/plain")],
+            Some(&base),
+            &ask
+        )
+        .unwrap()
+        .0,
+        415
+    );
 }
 
 fn assert_proxy_dashboard(db: &Path, oidc: bool) {
@@ -327,6 +504,7 @@ fn assert_proxy_dashboard(db: &Path, oidc: bool) {
         "next",
         "processing_report",
         "cycle",
+        "dialogue",
     ] {
         assert!(status.get(name).is_none());
     }
@@ -336,8 +514,14 @@ fn assert_proxy_dashboard(db: &Path, oidc: bool) {
     assert!(!html.contains("save-failed"));
     assert!(!html.contains("処理レポート"));
     assert!(!html.contains("run-demo"));
+    assert!(!html.contains("Factoryと対話"));
+    assert!(!html.contains("HUMAN MANDATE"));
     assert_eq!(get("/dashboard.js", host, &authorized).unwrap().0, 200);
-    for path in ["/api/approve/policy", "/api/approve/release"] {
+    for path in [
+        "/api/approve/policy",
+        "/api/approve/release",
+        "/api/dialogue",
+    ] {
         assert_eq!(
             send_request(proxy.1, "POST", path, host, &authorized, None, "{}")
                 .unwrap()
