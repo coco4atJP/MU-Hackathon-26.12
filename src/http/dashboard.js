@@ -27,6 +27,7 @@
     dialogueInitialized: false,
     dialogueNoticeTimer: null,
     goalBusy: false,
+    mascotSayBeforeDialogue: null,
   };
 
   const root = document.documentElement;
@@ -449,11 +450,16 @@
     const drawer = $("dialogue-drawer");
     if (!drawer) return;
     if (!drawer.open) {
+      const say = $("mascot-say");
+      state.mascotSayBeforeDialogue = say ? say.textContent : null;
       try {
-        drawer.showModal();
+        if (typeof drawer.show === "function") drawer.show();
+        else drawer.setAttribute("open", "");
       } catch (_) {
         drawer.setAttribute("open", "");
       }
+      if (say) say.textContent = "対話中!";
+      document.documentElement.classList.add("is-dialogue-open");
     }
     if (window.location.hash !== "#dialogue") {
       history.replaceState(
@@ -476,6 +482,21 @@
       if (typeof drawer.close === "function") drawer.close();
       else drawer.removeAttribute("open");
     }
+    finishDialogueClose();
+  }
+
+  function finishDialogueClose() {
+    document.documentElement.classList.remove("is-dialogue-open");
+    if (window.location.hash === "#dialogue") {
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+    const say = $("mascot-say");
+    if (say && state.mascotSayBeforeDialogue !== null) {
+      say.textContent = state.mascotSayBeforeDialogue;
+      state.mascotSayBeforeDialogue = null;
+    }
+    const trigger = $("crt-mascot");
+    if (trigger) trigger.focus({ preventScroll: true });
   }
 
   async function sendDialogueMessage(rawText) {
@@ -611,13 +632,25 @@
 
     const closeBtn = $("dialogue-close-btn");
     if (closeBtn) closeBtn.addEventListener("click", closeDialogue);
-    drawer.addEventListener("click", (event) => {
-      if (event.target === drawer) closeDialogue();
-    });
     drawer.addEventListener("close", () => {
-      if (window.location.hash === "#dialogue") {
-        history.replaceState(null, "", window.location.pathname + window.location.search);
-      }
+      if (!drawer.open) finishDialogueClose();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || !drawer.open) return;
+      const goalDialog = $("goal-dialog");
+      if (goalDialog && goalDialog.open) return;
+      event.preventDefault();
+      closeDialogue();
+    });
+    document.addEventListener("pointerdown", (event) => {
+      if (!drawer.open) return;
+      const goalDialog = $("goal-dialog");
+      if (goalDialog && goalDialog.open) return;
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (drawer.contains(target)) return;
+      if (target instanceof Element && target.closest("#crt-mascot")) return;
+      closeDialogue();
     });
 
     const suggestions = $("dialogue-suggestions");
@@ -1453,13 +1486,14 @@
       },
       { passive: true }
     );
-
   }
   if (crt) {
     const onMascotClick = () => {
       if (isLan) {
         state.cheerIdx = (state.cheerIdx + 1) % CHEERS.length;
         reactMascot(CHEERS[state.cheerIdx], true);
+      } else if ($("dialogue-drawer")?.open) {
+        closeDialogue();
       } else {
         openDialogue();
       }

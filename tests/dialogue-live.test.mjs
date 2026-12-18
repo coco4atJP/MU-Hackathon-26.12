@@ -107,6 +107,11 @@ test(
       assert.equal(await page.locator(".crt-talk-hint").count(), 1);
       await mascot.click();
       await page.waitForFunction(() => document.querySelector("#dialogue-drawer")?.open === true);
+      assert.equal(await drawer.evaluate((el) => el.matches(":modal")), false);
+      await page.locator(".brand-title").click();
+      await page.waitForFunction(() => document.querySelector("#dialogue-drawer")?.open === false);
+      await mascot.click();
+      await page.waitForFunction(() => document.querySelector("#dialogue-drawer")?.open === true);
       assert.match(await page.locator("#goal-text").innerText(), /直した不具合/);
       assert.match(await page.locator("#goal-origin").innerText(), /初期方針/);
       assert.match(await page.locator(".decision-title").innerText(), /担当順/);
@@ -203,6 +208,10 @@ test(
       await page.waitForFunction(() => window.location.hash !== "#dialogue");
       await mascot.focus();
       await page.keyboard.press("Enter");
+      await page.waitForFunction(() => document.querySelector("#dialogue-drawer")?.open === true);
+      await mascot.click();
+      await page.waitForFunction(() => document.querySelector("#dialogue-drawer")?.open === false);
+      await mascot.click();
       await page.waitForFunction(() => document.querySelector("#dialogue-drawer")?.open === true);
       await page.locator("#dialogue-close-btn").click();
       assert.deepEqual(errors, []);
