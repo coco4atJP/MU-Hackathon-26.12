@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import socket
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SETUP = [sys.executable, ROOT / "scripts/setup-factory.py"]
@@ -126,7 +128,9 @@ def supervision(out, fail_child):
             os.kill(pids["monitor"], signal.SIGTERM)
         else:
             process.send_signal(signal.SIGINT)
-        assert process.wait(timeout=6) == (1 if fail_child else 0)
+        stdout, stderr = process.communicate(timeout=10)
+        assert DUMMY not in stdout + stderr
+        assert process.returncode == (1 if fail_child else 0), (process.returncode, stderr[-1200:])
         assert not (state / "permit.json").exists()
         for pid in pids.values():
             try:
@@ -140,6 +144,30 @@ def supervision(out, fail_child):
             process.wait(timeout=6)
 
 
+def cleanup_race():
+    stop = runpy.run_path(str(SETUP[1]))["stop_children"]
+    for status in (0, None):
+        permit = Mock()
+        child = Mock(pid=123)
+        child.poll.return_value = status
+        other = Mock(pid=124)
+        def terminate(pid, sig):
+            if pid == child.pid:
+                raise PermissionError("group cannot be signalled")
+        with patch("os.killpg", side_effect=terminate) as sent, patch("time.sleep"):
+            try:
+                stop({"monitor": other, "cycle": child}, permit)
+            except PermissionError:
+                assert status is None, "already exited group prevented cleanup"
+            else:
+                assert status == 0, "ignored a live process permission error"
+            sent.assert_any_call(other.pid, signal.SIGTERM)
+            child.wait.assert_called_once()
+            other.wait.assert_called_once()
+            permit.unlink.assert_called_once_with(missing_ok=True)
+
+
+cleanup_race()
 with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
     tmp = Path(d).resolve()
     threading.Thread(target=server.serve_forever, daemon=True).start()
