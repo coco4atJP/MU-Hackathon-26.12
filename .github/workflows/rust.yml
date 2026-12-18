@@ -42,6 +42,8 @@ jobs:
           tester/node_modules/.bin/playwright install chromium --only-shell
           npm ci --prefix runtime/pi --omit=dev --ignore-scripts --no-audit --no-fund
           echo "FACTORY_TEST_PI=$PWD/runtime/pi/node_modules/.bin/pi" >> "$GITHUB_ENV"
+      - name: Verify setup and supervisor shutdown on both platforms
+        run: python3 tests/setup-smoke.py
       - name: Test browser adapters
         # Keep independent Chromium launches from competing during cold startup.
         run: node --test --test-concurrency=1 tests/*.test.mjs
@@ -75,7 +77,6 @@ jobs:
           python3 tests/recurrence-smoke.py
           python3 tests/cycle-outage-smoke.py
           python3 tests/resident-swarm-smoke.py
-          python3 tests/setup-smoke.py
           python3 tests/harness-rsi-smoke.py
       - name: Exercise Pi graph redesign, rollback and browser-driven improvement
         run: |
@@ -107,8 +108,6 @@ jobs:
 
   checks-macos:
     name: checks (macos-15)
-    # Keep the existing check name and full macOS coverage on main and manual runs.
-    if: github.event_name != 'pull_request'
     runs-on: macos-15
     timeout-minutes: 15
     steps: *rust-ci-steps

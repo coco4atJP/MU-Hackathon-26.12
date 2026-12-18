@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """既存製品またはサンプル 1 件をローカルの Factory に接続。設定・診断では推論しません。"""
 import argparse
-import contextlib
 import fcntl
 import http.client
 import ipaddress
@@ -394,6 +393,38 @@ def commands(out):
 
 
 
+def stop_children(children, permit):
+    """Stop every supervisor-owned session, even if another already exited."""
+    failures = []
+    try:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            for child in reversed(list(children.values())):
+                # Reap an exited leader before escalation. On macOS killpg
+                # can report EPERM for a group with only a zombie left.
+                child.poll()
+                try:
+                    os.killpg(child.pid, sig)
+                except ProcessLookupError:
+                    pass
+                except PermissionError as error:
+                    if child.poll() is None:
+                        failures.append(error)
+                except OSError as error:
+                    failures.append(error)
+            if sig == signal.SIGTERM:
+                time.sleep(0.5)
+        for child in children.values():
+            try:
+                child.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                failures.append(error)
+    finally:
+        # Remove the lease after the monitor has stopped writing it.
+        permit.unlink(missing_ok=True)
+    if failures:
+        raise failures[0]
+
+
 def supervised(out, port):
     """Run all four local processes. Never reuse a lease across starts."""
     require(0 < port <= 65535, "ポートは 1〜65535 です")
@@ -482,15 +513,7 @@ def supervised(out, port):
             except KeyboardInterrupt:
                 pass
             finally:
-                for sig in (signal.SIGTERM, signal.SIGKILL):
-                    for child in reversed(list(children.values())):
-                        with contextlib.suppress(ProcessLookupError):
-                            os.killpg(child.pid, sig)
-                    if sig == signal.SIGTERM:
-                        time.sleep(0.5)
-                for child in children.values():
-                    child.wait(timeout=3)
-                permit.unlink(missing_ok=True)
+                stop_children(children, permit)
 
 
 def doctor(out, create=False):
