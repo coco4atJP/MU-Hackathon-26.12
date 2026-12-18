@@ -2,6 +2,12 @@
 
 動いている製品へのフィードバックで製品を改善し、開発工程の失敗からは **工場の改善方法そのもの** を改善する。ハッカソン版は [Software RSI Factory の既存実装](https://github.com/coco4atJP/software-rsi-factory/commit/50239e49faa142b0e37c2829e7aecf20437dc8d3) を Rust 2024 に移植したものです。
 
+## ローンチPV
+
+[**30秒のローンチPVを見る（MP4・音声あり）**](launch-pv/out/software-rsi-factory-launch.mp4) · [制作ソース・再ビルド手順](launch-pv/README.md) · [クレジット](launch-pv/CREDITS.md)
+
+下書き消失を再現するローカルデモをもとに、修正の差し戻しから、工場が次の担当選びを変えるまでを描いた映像です。映像は演出を含み、実際の操作は[デモ手順](docs/closed-loop-demo.md)で再現できます。
+
 ## 掲示板から仕事を取り、工場そのものを改修する
 
 Swarm の中でテスト部署が問題を見つけ、開発担当が [掲示板](docs/board.md) から Issue を引き受けます。フィードバック部署が差し戻しや再発を次の改善に使います。監視と独立監査は Swarm の外で動作します。
