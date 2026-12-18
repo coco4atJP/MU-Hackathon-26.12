@@ -1113,6 +1113,8 @@ fn render(
     };
     let scope_badge = if lan {
         "プロキシ / 集計のみ · 読み取り専用"
+    } else if s["operator_intake"].as_bool() == Some(true) {
+        "ローカル / 作業依頼可"
     } else {
         "ローカル / 詳細 · 読み取り専用"
     };
@@ -1155,6 +1157,25 @@ fn render(
     render_kinetic_flow_svg(&mut out, s, replay, lan);
     if !lan {
         render_cycle(&mut out, &s["cycle"]);
+        if s["operator_intake"].as_bool() == Some(true) {
+            out.push_str(
+                r#"<section id="operator-requests" aria-labelledby="request-heading">
+  <header><h2 id="request-heading">工場への作業依頼</h2><span>ローカル操作</span></header>
+  <p>登録済みの調査・修正ルートから選んで送ります。通常の判定・検証を通ります。</p>
+  <form id="operator-request-form">
+    <label for="operator-route">改善してほしい箇所</label>
+    <select required id="operator-route" disabled></select>
+    <label for="operator-note">手元用メモ（任意。作業エージェントや外部には渡りません）</label>
+    <textarea id="operator-note" maxlength="500" rows="2"></textarea>
+    <button class="orange-cta" id="operator-submit" type="submit" disabled>依頼を送る</button>
+  </form>
+  <p id="operator-feedback" role="status"></p>
+  <h3>最近の受付</h3>
+  <p id="operator-empty">読み込み中…</p>
+  <ol id="operator-receipts"></ol>
+</section>"#,
+            );
+        }
     }
     out.push_str("</div>");
 
@@ -1165,6 +1186,64 @@ fn render(
     out
 }
 
+fn operator_requests(
+    mut request: Request,
+    path: &Path,
+    host: &str,
+    intake: &core::cycle::intake::Intake,
+) {
+    let failure = |reason| json!({"error": reason});
+    let (status, result) = match *request.method() {
+        Method::Get => match intake.status(path) {
+            Ok(body) => (200, body),
+            Err(_) => (503, failure("unavailable")),
+        },
+        Method::Post => {
+            let origin = format!("http://{host}");
+            // Some browsers omit Origin on a same-origin JSON fetch. Only
+            // accept an origin-less request when browser-supplied fetch
+            // metadata and referrer both agree, with a non-simple header.
+            let origin_ok = if request.headers().iter().any(|h| h.field.equiv("Origin")) {
+                unique_header(&request, "Origin") == Some(origin.as_str())
+            } else {
+                unique_header(&request, "Sec-Fetch-Site") == Some("same-origin")
+                    && unique_header(&request, "Referer")
+                        .is_some_and(|r| r.starts_with(&format!("{origin}/")))
+                    && unique_header(&request, "X-Factory-Request") == Some("1")
+            };
+            let size_ok = unique_header(&request, "Content-Length")
+                .and_then(|value| value.parse::<usize>().ok())
+                .is_some_and(|size| {
+                    (1..=4096).contains(&size) && request.body_length() == Some(size)
+                });
+            let json_ok = unique_header(&request, "Content-Type").is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+            });
+            if !origin_ok {
+                (403, failure("origin"))
+            } else if !size_ok {
+                (413, failure("size"))
+            } else if !json_ok {
+                (415, failure("content-type"))
+            } else {
+                match core::read_json(request.as_reader(), 4096) {
+                    Ok(input) => match intake.submit(path, input) {
+                        Ok(Some(id)) => (202, json!({"id":id})),
+                        Ok(None) => (422, failure("invalid-request")),
+                        Err(_) => (503, failure("unavailable")),
+                    },
+                    Err(_) => (422, failure("invalid-request")),
+                }
+            }
+        }
+        _ => (404, failure("not-found")),
+    };
+    reply(request, status, "application/json", result.to_string());
+}
+
 fn startup_banner(host: &str) -> String {
     format!("Factory dashboard listening on http://{host}/ (ブラウザで開いてください)")
 }
@@ -1173,9 +1252,17 @@ pub fn dashboard(
     path: &Path,
     port: u16,
     proxy_config: Option<(&str, &[String], bool)>,
+    cycle_config: Option<&Path>,
 ) -> Result<()> {
     let proxy = proxy_config
         .map(|(host, users, oidc)| ProxyView::new(host, users, oidc))
+        .transpose()?;
+    ensure!(
+        proxy.is_none() || cycle_config.is_none(),
+        "proxy is read-only"
+    );
+    let intake = cycle_config
+        .map(|config| core::cycle::intake::Intake::open(path, config))
         .transpose()?;
     let replay = core::demo()?;
     let (server, host) = listen(Ipv4Addr::LOCALHOST, port)?;
@@ -1192,6 +1279,11 @@ pub fn dashboard(
         };
         if !allowed {
             reply(request, 403, "text/plain", "Forbidden".into());
+        } else if request.url() == "/api/operator-requests" {
+            match &intake {
+                Some(intake) => operator_requests(request, path, &host, intake),
+                None => reply(request, 404, "text/plain", "Not found".into()),
+            }
         } else if request.method() != &Method::Get
             || !matches!(url, "/" | "/api/status" | "/dashboard.js")
         {
@@ -1206,7 +1298,10 @@ pub fn dashboard(
             reply(request, 404, "text/plain", "Not found".into());
         } else {
             match snapshot_with_report(path, after, aggregate, !aggregate) {
-                Ok((state, report)) if url == "/" => {
+                Ok((mut state, report)) if url == "/" => {
+                    if intake.is_some() {
+                        state["operator_intake"] = json!(true);
+                    }
                     let body = render(&state, report.as_ref(), &replay, aggregate, after);
                     reply(request, 200, "text/html", body);
                 }

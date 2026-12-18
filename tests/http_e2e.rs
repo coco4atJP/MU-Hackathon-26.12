@@ -357,3 +357,177 @@ fn assert_proxy_dashboard(db: &Path, oidc: bool) {
         404
     );
 }
+
+#[test]
+fn local_operator_request_reaches_cycle_and_keeps_its_own_receipt() {
+    use std::fs;
+    let base = tempfile::tempdir().unwrap();
+    let db = base.path().join("factory.sqlite3");
+    let config = base.path().join("loop.json");
+    // Use the actual offline product, workers and monitor. No probes run in
+    // this test: the first job can only come from the dashboard request.
+    let setup = Command::new("python3")
+        .args([
+            "-B",
+            "-c",
+            "
+import sys
+from pathlib import Path
+sys.path.insert(0, 'examples/closed-loop')
+import demo
+demo.setup(Path(sys.argv[1]))
+",
+        ])
+        .arg(base.path())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(setup.status.success(), "{:?}", setup);
+    let mut fixture: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    fixture["probes"] = json!([]);
+    fs::write(&config, fixture.to_string()).unwrap();
+    let tick = || {
+        let result = Command::new(env!("CARGO_BIN_EXE_factory"))
+            .arg("--db")
+            .arg(&db)
+            .args(["cycle", "--once", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result);
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let api = "/api/operator-requests";
+    let dash_args = ["dashboard", "--cycle-config", config.to_str().unwrap()];
+    let dash = Service::start(&db, &dash_args, true);
+    fn get(port: u16, path: &str) -> Option<Value> {
+        let (status, data) = request(port, "GET", path, None, "")?;
+        (status == 200).then(|| serde_json::from_str(&data).unwrap())
+    }
+    assert_eq!(eventually(|| get(dash.1, api))["ready"], false);
+    assert!(tick()["delivery"].is_null());
+    assert_eq!(get(dash.1, api).unwrap()["ready"], true);
+    assert!(
+        request(dash.1, "GET", "/", None, "")
+            .unwrap()
+            .1
+            .contains("工場への作業依頼")
+    );
+    let origin = format!("http://127.0.0.1:{}", dash.1);
+    let note = "operator-private synthetic memo";
+    let input = json!({"id":"12345678abcd12345678abcdef123456","area":"editor","code":"draft-lost","note":note});
+    let post = |origin: Option<&str>, input: &Value| {
+        request(dash.1, "POST", api, origin, &input.to_string()).unwrap()
+    };
+    assert_eq!(post(None, &input).0, 403);
+    assert_eq!(post(Some("https://outside.invalid"), &input).0, 403);
+    let mut invalid = input.clone();
+    invalid["code"] = json!("not-configured");
+    assert_eq!(post(Some(&origin), &invalid).0, 422);
+    let local_host = format!("127.0.0.1:{}", dash.1);
+    let referer = format!("{origin}/");
+    let fallback = |origin, referer: &str, site| {
+        send_request(
+            dash.1,
+            "POST",
+            api,
+            &local_host,
+            &[
+                ("Sec-Fetch-Site", site),
+                ("Referer", referer),
+                ("X-Factory-Request", "1"),
+            ],
+            origin,
+            &input.to_string(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        fallback(None, "https://outside.invalid/", "same-origin").0,
+        403
+    );
+    assert_eq!(fallback(None, &referer, "cross-site").0, 403);
+    assert_eq!(
+        fallback(Some("https://outside.invalid"), &referer, "same-origin").0,
+        403
+    );
+    let result = fallback(None, &referer, "same-origin");
+    assert_eq!(result.0, 202);
+    let id = serde_json::from_str::<Value>(&result.1).unwrap()["id"].clone();
+    assert_eq!(result, post(Some(&origin), &input));
+    invalid = input.clone();
+    invalid["note"] = json!("changed note");
+    assert_eq!(post(Some(&origin), &invalid).0, 422);
+    let before = get(dash.1, api).unwrap();
+    assert_eq!(before["items"].as_array().unwrap().len(), 1);
+    assert_eq!(before["items"][0]["state"], "received");
+    assert_eq!(before["items"][0]["note"], note);
+    assert!(
+        !get(dash.1, "/api/status")
+            .unwrap()
+            .to_string()
+            .contains(note)
+    );
+    assert_eq!(tick()["delivery"]["state"], "review-rejected");
+    let first = get(dash.1, api).unwrap();
+    assert_eq!(first["items"][0]["id"], id);
+    assert_eq!(first["items"][0]["state"], "queued");
+    assert_eq!(first["items"][0]["attempts"], 1);
+
+    assert_eq!(tick()["delivery"]["state"], "merged");
+    let merged = get(dash.1, api).unwrap();
+    assert_eq!(merged["items"][0]["job"], first["items"][0]["job"]);
+    assert_eq!(merged["items"][0]["state"], "merged");
+    assert_eq!(merged["items"][0]["attempts"], 2);
+    let mut recurrence = input.clone();
+    recurrence["id"] = json!("abcdef78abcd12345678abcdef123456");
+    assert_eq!(post(Some(&origin), &recurrence).0, 202);
+    let two = get(dash.1, api).unwrap();
+    assert_eq!(two["items"][0]["state"], "received");
+    assert!(two["items"][0]["job"].is_null());
+    assert_eq!(two["items"][1]["state"], "merged");
+    drop(dash);
+    let restarted = Service::start(&db, &dash_args, true);
+    assert_eq!(eventually(|| get(restarted.1, api)), two);
+
+    let direct = Service::start(&db, &["dashboard"], true);
+    assert_eq!(
+        eventually(|| request(direct.1, "GET", api, None, "")).0,
+        404
+    );
+    let proxy = Service::start(
+        &db,
+        &[
+            "dashboard",
+            "--proxy-host",
+            "factory.example.test",
+            "--proxy-user",
+            "viewer@example.test",
+        ],
+        true,
+    );
+    let via_proxy = |method, path| {
+        send_request(
+            proxy.1,
+            method,
+            path,
+            "factory.example.test",
+            &[
+                ("Tailscale-User-Login", "viewer@example.test"),
+                ("X-Forwarded-Host", "factory.example.test"),
+                ("X-Forwarded-Proto", "https"),
+            ],
+            None,
+            "{}",
+        )
+    };
+    assert_eq!(eventually(|| via_proxy("GET", "/")).0, 200);
+    assert!(
+        !via_proxy("GET", "/")
+            .unwrap()
+            .1
+            .contains("工場への作業依頼")
+    );
+    assert_eq!(via_proxy("GET", api).unwrap().0, 404);
+    assert_eq!(via_proxy("POST", api).unwrap().0, 404);
+}
