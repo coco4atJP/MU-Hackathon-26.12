@@ -1,8 +1,8 @@
 # Software RSI Factory
 
-[![Software RSI Factory — 30秒のローンチPVを再生](launch-pv/cover.svg)](launch-pv/out/software-rsi-factory-launch.mp4)
+https://github.com/user-attachments/assets/6e5a68a3-1499-4add-924b-69b1e492f4ec
 
-[**▶ ローンチPVを見る（30秒・音声あり）**](launch-pv/out/software-rsi-factory-launch.mp4) · [制作・クレジット](launch-pv/README.md)
+[MP4を開く（30秒・音声あり）](launch-pv/out/software-rsi-factory-launch.mp4) · [制作・クレジット](launch-pv/README.md)
 
 **製品を直す。直し方も、次の仕事に向けて改善する。**
 
