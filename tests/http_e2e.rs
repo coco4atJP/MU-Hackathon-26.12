@@ -256,6 +256,10 @@ fn browser_contract_through_daemon_and_read_only_dashboard() {
     assert!(html.contains("Factoryと対話"));
     assert!(html.contains("HUMAN MANDATE"));
     assert!(html.contains("id=\"dialogue-drawer\""));
+    assert!(html.contains("aria-controls=\"dialogue-drawer\""));
+    assert!(html.contains("class=\"crt-talk-hint\""));
+    assert!(html.contains("対話をひらく"));
+    assert!(!html.contains("id=\"dialogue-open-btn\""));
     assert!(html.contains(r#"<script src="/dashboard.js" defer>"#));
     assert!(!html.contains("open-approval-btn"));
     let (code, script) = request(dash.1, "GET", "/dashboard.js", None, "").unwrap();

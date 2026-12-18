@@ -108,11 +108,13 @@
       badge.textContent = String(count);
       badge.hidden = count <= 0;
     }
-    const open = $("dialogue-open-btn");
-    if (open) {
-      open.setAttribute(
+    const trigger = $("crt-mascot");
+    if (trigger) {
+      trigger.setAttribute(
         "aria-label",
-        count > 0 ? `Factoryと対話（確認待ち ${count} 件）` : "Factoryと対話"
+        count > 0
+          ? `ファクトリーくん（クリックでFactoryと対話を開く。確認待ち ${count} 件）`
+          : "ファクトリーくん（クリックでFactoryと対話を開く）"
       );
     }
   }
@@ -607,8 +609,6 @@
     delete drawer.dataset.initial;
     if (initial) renderDialogue(initial, { force: true, forceScroll: true });
 
-    const openBtn = $("dialogue-open-btn");
-    if (openBtn) openBtn.addEventListener("click", openDialogue);
     const closeBtn = $("dialogue-close-btn");
     if (closeBtn) closeBtn.addEventListener("click", closeDialogue);
     drawer.addEventListener("click", (event) => {
@@ -1454,9 +1454,15 @@
       { passive: true }
     );
 
+  }
+  if (crt) {
     const onMascotClick = () => {
-      state.cheerIdx = (state.cheerIdx + 1) % CHEERS.length;
-      reactMascot(CHEERS[state.cheerIdx], true);
+      if (isLan) {
+        state.cheerIdx = (state.cheerIdx + 1) % CHEERS.length;
+        reactMascot(CHEERS[state.cheerIdx], true);
+      } else {
+        openDialogue();
+      }
     };
     crt.addEventListener("click", onMascotClick);
     crt.addEventListener("keydown", (e) => {

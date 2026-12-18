@@ -99,8 +99,13 @@ test(
       await page.goto(`${base}/`, { waitUntil: "load" });
       const drawer = page.locator("#dialogue-drawer");
       assert.equal(await drawer.evaluate((el) => el.open), false);
-      assert.equal(await page.locator("#dialogue-open-btn").isVisible(), true);
-      await page.locator("#dialogue-open-btn").click();
+      assert.equal(await page.locator("#dialogue-open-btn").count(), 0);
+      const mascot = page.locator("#crt-mascot");
+      assert.equal(await mascot.isVisible(), true);
+      assert.match(await mascot.getAttribute("aria-label"), /Factoryと対話/);
+      assert.equal(await page.locator(".pod-hint").innerText(), "対話をひらく");
+      assert.equal(await page.locator(".crt-talk-hint").count(), 1);
+      await mascot.click();
       await page.waitForFunction(() => document.querySelector("#dialogue-drawer")?.open === true);
       assert.match(await page.locator("#goal-text").innerText(), /直した不具合/);
       assert.match(await page.locator("#goal-origin").innerText(), /初期方針/);
@@ -196,6 +201,10 @@ test(
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => document.querySelector("#dialogue-drawer")?.open === false);
       await page.waitForFunction(() => window.location.hash !== "#dialogue");
+      await mascot.focus();
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => document.querySelector("#dialogue-drawer")?.open === true);
+      await page.locator("#dialogue-close-btn").click();
       assert.deepEqual(errors, []);
     } finally {
       if (browser) await browser.close();

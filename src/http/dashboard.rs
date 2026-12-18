@@ -238,16 +238,44 @@ fn render_svg_intake(out: &mut String, s: &Value, lan: bool) {
     out.push_str("</g>");
 }
 
-fn render_crt_mascot(out: &mut String, say: &str) {
+fn render_crt_mascot(out: &mut String, say: &str, talk: bool, pending: u64) {
+    let hint = if talk {
+        "対話をひらく"
+    } else {
+        "CLICK TO CHEER"
+    };
+    let pending_badge = if talk {
+        let hidden = if pending > 0 { "" } else { " hidden" };
+        format!(
+            r#"<span class="dialogue-cta-count" id="dialogue-cta-count"{hidden}>{pending}</span>"#
+        )
+    } else {
+        String::new()
+    };
+    let label = if talk {
+        "ファクトリーくん（クリックでFactoryと対話を開く）"
+    } else {
+        "ファクトリーくん（クリックでリアクション）"
+    };
+    let controls = if talk {
+        r#" aria-controls="dialogue-drawer" title="クリックしてFactoryと対話を開く""#
+    } else {
+        ""
+    };
+    let cue = if talk {
+        r#"<span class="crt-talk-hint" aria-hidden="true"><span class="crt-talk-dot"></span>Factoryと対話<span class="crt-talk-arrow">→</span></span>"#
+    } else {
+        ""
+    };
     let _ = write!(
         out,
         r##"<section class="mascot-pod" aria-label="ファクトリーくんモニター">
   <div class="pod-header">
     <span class="pod-title"><span class="pod-led" aria-hidden="true"></span>ファクトリーくん MONITOR</span>
-    <span class="pod-hint">CLICK TO CHEER</span>
+    <span class="pod-status"><span class="pod-hint">{hint}</span>{pending_badge}</span>
   </div>
   <div class="crt-bezel">
-    <div id="crt-mascot" class="crt-screen" role="button" tabindex="0" aria-label="ファクトリーくん（クリックでジャンプ＆リアクション）">
+    <div id="crt-mascot" class="crt-screen" role="button" tabindex="0" aria-label="{label}"{controls}>
       <svg class="mascot-svg" viewBox="0 0 320 184" preserveAspectRatio="xMidYMid meet" role="img" aria-label="ファクトリーくん">
         <!-- Corner CRT Glint -->
         <path d="M 18 28 Q 22 14 44 12" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" opacity="0.65"/>
@@ -336,7 +364,7 @@ fn render_crt_mascot(out: &mut String, say: &str) {
         </g>
 
         <text x="296" y="172" text-anchor="end" fill="#4f6053" font-size="9" font-weight="800" class="mono">FACTORY-BUDDY // LIVE</text>
-      </svg>
+      </svg>{cue}
     </div>
   </div>
 </section>"##,
@@ -903,7 +931,12 @@ fn render_right_rail(
     let eval_cases = sorted_eval_cases(&replay["evaluation"]);
 
     out.push_str(r#"<aside class="rail-column" aria-label="コンパニオン＆詳細インスペクター">"#);
-    render_crt_mascot(out, mascot_say);
+    render_crt_mascot(
+        out,
+        mascot_say,
+        !lan,
+        s["dialogue"]["pending_count"].as_u64().unwrap_or(0),
+    );
 
     let inspector_mode = if lan {
         "PROXY / READ ONLY"
@@ -1252,15 +1285,6 @@ fn render(
         format!("/?after={}", escape(after))
     };
     let policy_str = esc(&s["policy"]);
-    let dialogue_launcher = if lan {
-        String::new()
-    } else {
-        let pending = s["dialogue"]["pending_count"].as_u64().unwrap_or(0);
-        let hidden = if pending > 0 { "" } else { " hidden" };
-        format!(
-            r#"<button type="button" class="dialogue-cta" id="dialogue-open-btn" aria-haspopup="dialog" aria-controls="dialogue-drawer" title="長期目標と判断の理由を確かめる"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5.5h14v10H9l-4 3v-13Z"/><path d="M9 9h6M9 12h4"/></svg><span>Factoryと対話</span><span class="dialogue-cta-count" id="dialogue-cta-count"{hidden}>{pending}</span></button>"#
-        )
-    };
 
     let mut out = format!(
         r#"<!doctype html>
@@ -1279,7 +1303,6 @@ fn render(
         <span id="health-rack" class="status-chip {}"><span class="status-dot" aria-hidden="true"></span><span id="health-label">{}</span></span>
         <span class="rule-pill">実運用ルール <code id="active-policy">{policy_str}</code></span>
         <time id="heartbeat-time" class="clock-readout" title="{}">{}</time>
-        {dialogue_launcher}
         <button type="button" id="anim-toggle-btn" class="hw-toggle" aria-pressed="true"><span>アニメ</span><span class="t-state">ON</span></button>
         <button type="button" id="auto-toggle" class="hw-toggle" aria-pressed="true"><span>自動更新</span><span class="t-state">ON</span></button>
         <a id="refresh-btn" class="orange-cta" href="{cursor}">{ICON_REFRESH}<span>更新</span></a>
