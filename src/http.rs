@@ -317,6 +317,82 @@ fn cycle_board(c: &Connection, visible_issues: &[Value]) -> Result<Option<Value>
     ))
 }
 
+// Product labels, selector hashes, URLs, screenshots, trace and event IDs
+// never cross this boundary. Only known actions and reasons can be displayed.
+fn browser_history(c: &Connection) -> Result<Vec<Value>> {
+    if !c.table_exists(None, "cycle_browser_runs")? {
+        return Ok(vec![]);
+    }
+    let mut query = c.prepare(
+        "SELECT id, at, area, code, state, detail, event_id IS NOT NULL
+           FROM cycle_browser_runs
+          WHERE state IN ('finding','improvement','passed','verified','unavailable')
+            AND typeof(at)='integer' AND at BETWEEN 0 AND 253402300799
+            AND length(CAST(area AS BLOB)) BETWEEN 1 AND 64
+            AND length(CAST(code AS BLOB)) BETWEEN 1 AND 64
+            AND typeof(detail)='text' AND length(CAST(detail AS BLOB))<=4096
+          ORDER BY id DESC LIMIT 20",
+    )?;
+    let mut runs = vec![];
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let (Ok(area), Ok(code)) = (row.get::<_, String>(2), row.get::<_, String>(3)) else {
+            continue;
+        };
+        if !core::token(&area) || !core::token(&code) {
+            continue;
+        }
+        let state: String = row.get(4)?;
+        let mut item = json!({
+            "id":row.get::<_,i64>(0)?, "at":row.get::<_,u64>(1)?,
+            "area":area, "code":code, "state":state,
+            "reported":row.get::<_,bool>(6)?
+        });
+        if state != "unavailable" {
+            let Ok(raw) = row.get::<_, String>(5) else {
+                continue;
+            };
+            let Ok(d) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let Some(actions) = d["actions"].as_array() else {
+                continue;
+            };
+            if actions.len() > 64
+                || d["steps"].as_u64() != Some(actions.len() as u64)
+                || !matches!(d["states"].as_u64(), Some(1..=128))
+                || !actions.iter().all(|a| {
+                    matches!(
+                        a.as_str(),
+                        Some("fill" | "click" | "check" | "select" | "reload" | "type" | "press")
+                    )
+                })
+            {
+                continue;
+            }
+            item["states"] = d["states"].clone();
+            item["actions"] = d["actions"].clone();
+            if matches!(
+                d["reason"].as_str(),
+                Some("page-error" | "invariant" | "small-target" | "missing-label" | "extra-steps")
+            ) {
+                item["reason"] = d["reason"].clone();
+                if d["improvement"] == true
+                    && let (Some(measured), Some(limit)) =
+                        (d["observed"].as_u64(), d["limit"].as_u64())
+                    && measured <= 1_000_000
+                    && limit <= 1_000_000
+                {
+                    item["observed"] = json!(measured);
+                    item["limit"] = json!(limit);
+                }
+            }
+        }
+        runs.push(item);
+    }
+    Ok(runs)
+}
+
 // The adoption log is local only. Never copy evidence, candidate text, paths,
 // digests, approval data or arbitrary assessment JSON into a snapshot.
 fn rsi_history(c: &Connection) -> Result<Vec<Value>> {
@@ -450,6 +526,7 @@ fn snapshot_with_report(
         return Ok((s, None));
     }
     s["rsi_history"] = json!(rsi_history(&t)?);
+    s["browser_history"] = json!(browser_history(&t)?);
     if let Some(cycle) = cycle_status(&t)? {
         s["cycle"] = json!(cycle);
     }

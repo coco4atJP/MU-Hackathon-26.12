@@ -7,7 +7,7 @@ cargo build --locked
 python3 scripts/setup-factory.py init
 ```
 
-対話式の最初の質問で Enter を押すと、時計のサンプルを選べます。既存製品の場合は Git ルートのパスを入力します。最後に表示されるコマンドは、その製品専用です。設定先には新しいディレクトリを指定してください。既存の設定は上書きしません。
+対話式の最初の質問で Enter を押すと、時計のサンプルを選べます。画面で試す場合は `browser`（不具合）または `usability`（改善）を選びます。[Chromium の準備と試運転](browser-cycle.md)と[任意の Dexter 接続](dexter.md)を参照してください。既存製品の場合は Git ルートのパスを入力します。最後に表示されるコマンドは、その製品専用です。設定先には新しいディレクトリを指定してください。既存の設定は上書きしません。
 
 **初期化と診断ではモデルを呼びません。** Pi のインストールを選んだ場合だけ npm からパッケージを取得します。作業を登録して `once`、`cycle`、`supervised` のいずれかを起動すると、対象ファイルの全文、期待する動作、共有を選んだ依頼内容や差分が設定先に送られます。外部 API の料金とデータの送信範囲を確認し、対象から秘密や個人情報を除いてください。
 
@@ -104,16 +104,25 @@ python3 scripts/setup-factory.py init --example clock --out ../clock-pi \
 
 `second-coder` は同じエンドポイントで利用できる別のモデル名です。追加順に境界値、互換性、状態遷移の不変条件に着目するように依頼します。同じモデル名も指定できます。Pi 単体で試す場合は `--peer-model second-coder` を外します。Pi はツールを使わず、指定ファイルに対する置換案を返します。詳しくは [Pi の実行範囲](runtime-adapters.md)を参照してください。
 
-### Pi の出力を扱う仕組みも改善する
+### Pi のハーネスを自律的に再設計する
 
-設定した Pi が固定版の場合、任意で出力形式の問題を記録できます。初期化すると `pi.json` に観測先を追加します。適用中の版と検出した形式は `status` で確認します。
+固定版 Pi の失敗を観測し、提案前の計画や再考への分岐を組み替えます。初期化は一度だけ行います。初期状態は `stock` です。許可なしの `evolve` は記録された失敗から候補を作り、ローカルで評価するところまでです。
 
 ```sh
-python3 scripts/harness-rsi.py --config ../clock-pi/pi.json init --state ../clock-pi/harness
-python3 scripts/harness-rsi.py --config ../clock-pi/pi.json status
+cfg=../clock-pi/pi.json
+python3 scripts/harness-rsi.py --config "$cfg" init --state ../clock-pi/harness
+python3 scripts/harness-rsi.py --config "$cfg" status
+python3 scripts/harness-rsi.py --config "$cfg" evolve
 ```
 
-初期状態は `stock` です。観測だけで新しい版が適用されることはありません。運転中の設定変更は巡回を止めてから行ってください。
+自動採用を許可する場合は、次のコマンドで許可ファイルを作ってから、工場と別の端末で再設計処理を起動します。この例では **提案 1 件あたり最大 2 回の追加推論** が発生します。料金がかかる場合があります。追加推論を禁止する場合は `0` に変更します。
+
+```sh
+python3 scripts/harness-rsi.py --config "$cfg" grant --out ../clock-pi/graph-grant --max-extra-turns 2
+python3 scripts/harness-rsi.py --config "$cfg" evolve --grant ../clock-pi/graph-grant --watch
+```
+
+[Pi の設計変更と復旧](harness-rsi.md)で評価基準、許可の取り消し、設計用モデルの接続方法を確認できます。
 
 ### 等級判定を別モデルに任せる例
 

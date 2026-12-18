@@ -7,6 +7,61 @@ use super::*;
 #[serde(deny_unknown_fields)]
 struct Reply {
     finding: bool,
+    browser: Option<Observation>,
+    #[serde(default)]
+    replayed: bool,
+}
+
+/// Only bounded action names and measurements cross into the audit ledger.
+/// Screenshots, control labels, input values and page errors stay outside.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
+    reason: String,
+    steps: u8,
+    states: u8,
+    trace: String,
+    actions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    improvement: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<u16>,
+}
+
+impl Observation {
+    fn valid(&self, finding: bool) -> bool {
+        self.trace.len() == 64
+            && self
+                .trace
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && (1..=128).contains(&self.states)
+            && self.steps <= 64
+            && self.actions.len() == usize::from(self.steps)
+            && self.actions.iter().all(|a| {
+                matches!(
+                    a.as_str(),
+                    "click" | "fill" | "check" | "select" | "reload" | "press" | "type"
+                )
+            })
+            && match (
+                self.reason.as_str(),
+                self.improvement,
+                self.observed,
+                self.limit,
+            ) {
+                ("ok", None, None, None) => !finding,
+                ("page-error" | "invariant", None, None, None) => finding,
+                ("small-target", Some(true), Some(n), Some(k @ 1..=256)) => finding == (n < k),
+                ("missing-label", Some(true), Some(n @ 0..=1), Some(1)) => finding == (n == 0),
+                ("extra-steps", Some(true), Some(n @ 0..=64), Some(k @ 1..=64)) => {
+                    finding == (n > k)
+                }
+                _ => false,
+            }
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,6 +168,15 @@ pub(super) fn probe(
     case: Option<&str>,
     steps: &[String],
 ) -> Result<bool> {
+    Ok(observe(team, p, case, steps)?.finding)
+}
+
+fn observe(
+    team: &topology::Team,
+    p: &Probe,
+    case: Option<&str>,
+    steps: &[String],
+) -> Result<Reply> {
     let mut request = json!({"probe":p.id,"area":p.area,"code":p.code,"case":case});
     if let Some(unit) = team.unit("testing", &p.id) {
         request["unit"] = json!(unit);
@@ -121,8 +185,20 @@ pub(super) fn probe(
     if !steps.is_empty() {
         request["steps"] = json!(steps);
     }
-    let result: Reply = Worker::new(&p.worker)?.call_bounded(&request, Duration::from_secs(12))?;
-    Ok(result.finding)
+    let result: Reply = Worker::new(&p.worker)?.call_bounded(
+        &request,
+        Duration::from_secs(if p.browser { 220 } else { 12 }),
+    )?;
+    ensure!(
+        p.browser == result.browser.is_some()
+            && (!result.replayed || (p.browser && !result.finding))
+            && result
+                .browser
+                .as_ref()
+                .is_none_or(|b| b.valid(result.finding)),
+        "invalid browser observation"
+    );
+    Ok(result)
 }
 
 pub(super) fn explore(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
@@ -159,10 +235,25 @@ pub(super) fn explore(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
         ensure!(cfg.permitted()?, "probe permission expired");
         let current = p.current(c)?;
         let (ticket, owner) = board::service(c, cfg, Some((&p.id, &p.area, &p.code)))?;
-        let result = probe(&cfg.team, p, None, &current);
+        let result = observe(&cfg.team, p, None, &current);
+        let observation = result.as_ref().ok().and_then(|r| r.browser.as_ref());
+        let detail = observation.map_or_else(|| json!({}), |b| json!(b));
         let outcome = match &result {
-            Ok(true) => "finding",
-            Ok(false) => "passed",
+            Ok(r) if r.finding && detail["improvement"] == true => "improvement",
+            Ok(r) if r.finding => "finding",
+            Ok(r)
+                if r.replayed
+                    && c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM cycle_evidence WHERE source='probe'
+                 AND area=? AND code=? AND json_extract(detail,'$.probe')=?
+                 AND json_extract(detail,'$.browser.trace')=?)",
+                        params![p.area, p.code, p.id, detail["trace"].as_str()],
+                        |row| row.get::<_, bool>(0),
+                    )? =>
+            {
+                "verified"
+            }
+            Ok(_) => "passed",
             Err(_) => "unavailable",
         };
         let t = c.transaction()?;
@@ -186,7 +277,8 @@ pub(super) fn explore(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
                 findings.push(json!({"probe":p.id,"state":"unavailable"}));
                 before
             }
-            Ok(finding) => {
+            Ok(reply) => {
+                let finding = reply.finding;
                 if finding && (!before || delivered_since_finding(&t, &p.area, &p.code, &p.id)?) {
                     let event = Event {
                         event_id: format!("probe-{}", uuid::Uuid::new_v4()),
@@ -195,21 +287,26 @@ pub(super) fn explore(c: &mut Connection, cfg: &Config) -> Result<Vec<Value>> {
                         code: p.code.clone(),
                     };
                     put(&t, &event)?;
-                    record(
-                        &t,
-                        "probe",
-                        &p.area,
-                        &p.code,
-                        &event.event_id,
-                        &json!({"probe":p.id,"persona":owner}),
-                    )?;
+                    let mut evidence = json!({"probe":p.id,"persona":owner});
+                    if p.browser {
+                        evidence["browser"] = detail.clone();
+                    }
+                    record(&t, "probe", &p.area, &p.code, &event.event_id, &evidence)?;
                     board::handoff(&t, &ticket, "probe", &json!(p.code))?;
-                    findings.push(json!({"probe":p.id,"event":event.event_id,"state":"finding"}));
+                    findings.push(json!({"probe":p.id,"event":event.event_id,"state":outcome}));
                     id = Some(event.event_id);
                 }
                 finding
             }
         };
+        if p.browser {
+            t.execute(
+                "INSERT INTO cycle_browser_runs(at,probe,area,code,state,detail,event_id)
+                VALUES(?,?,?,?,?,?,?)",
+                params![now(), p.id, p.area, p.code, outcome, detail.to_string(), id],
+            )?;
+            t.execute("DELETE FROM cycle_browser_runs WHERE id <= (SELECT max(id)-512 FROM cycle_browser_runs)",[])?;
+        }
         t.execute("INSERT INTO cycle_sensors VALUES (?,?,?,?) ON CONFLICT(probe) DO UPDATE SET
             failed=excluded.failed,seq=excluded.seq,event=COALESCE(excluded.event,cycle_sensors.event)",
             params![p.id,failed,seq,id])?;

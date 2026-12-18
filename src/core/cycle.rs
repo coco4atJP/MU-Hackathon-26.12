@@ -53,6 +53,8 @@ struct Probe {
     worker: PathBuf,
     #[serde(default)]
     allowed: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    browser: bool,
     #[serde(default)]
     steps: Vec<String>,
 }
@@ -184,7 +186,8 @@ impl Config {
             p.worker = base.join(&p.worker);
             ensure!(
                 (p.allowed.is_empty() && p.steps.is_empty())
-                    || ((1..=32).contains(&p.allowed.len())
+                    || (!p.browser
+                        && (1..=32).contains(&p.allowed.len())
                         && p.allowed.iter().all(|a| token(a))
                         && p.allowed.iter().collect::<BTreeSet<_>>().len() == p.allowed.len()
                         && p.valid(&p.steps)),
@@ -205,6 +208,18 @@ impl Config {
                 "invalid or duplicate route/persona"
             );
             r.delivery = base.join(&r.delivery);
+        }
+        for p in cfg.probes.iter().filter(|p| p.browser) {
+            let route = cfg
+                .routes
+                .iter()
+                .find(|r| r.area == p.area && r.code == p.code)
+                .context("missing browser delivery route")?;
+            let delivery: Value = read_json(fs::File::open(&route.delivery)?, 1024 * 1024)?;
+            ensure!(
+                delivery["browser"] == true,
+                "browser probe requires replay check"
+            );
         }
         Ok(cfg)
     }

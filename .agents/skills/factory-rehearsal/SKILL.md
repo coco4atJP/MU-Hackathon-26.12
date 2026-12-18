@@ -14,3 +14,9 @@ description: コード凍結前に、監視付きのローカル運転、工場�
 5. `node --test tests/*.test.mjs` のブラウザ試験がスキップされていないことを確認する。テスト環境は [CI](../../../.github/workflows/rust.yml) に合わせる。`bash lean/check.sh` で証明と監視バイナリを照合する。
 
 実際の推論品質を確認する場合は、利用が認められた手元のモデルに [導入ガイド](../../../docs/setup.md) の時計サンプルを接続する。操作画面から目標と受け入れ条件を送り、案ごとの検証結果、判定経路、統合先の差分を照合する。模擬応答と実モデル、ローカル統合と本番配布をそれぞれ区別して報告する。
+
+## 画面探索とハーネスの構造変更
+
+- `python3 tests/browser-cycle-smoke.py` で Chromium が下書き消失と小さい保存ボタンを別々に発見し、修正後に操作を再現することを確認する。
+- `node --test tests/dexter.test.mjs` ではローカルの固定応答を使い、別のボタンや古いフレームをクリックしないことを確認する。実モデル試験を行う場合だけ隔離環境の `FACTORY_TEST_DEXTER` を指定する。
+- `FACTORY_TEST_PI` を設定し、`python3 tests/pi-architecture-smoke.py` と `python3 tests/harness-evolution-smoke.py` で世代更新、予算、許可の失効、復旧を試す。固定応答と実モデルでの評価を区別する。

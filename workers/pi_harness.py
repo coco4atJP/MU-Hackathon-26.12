@@ -51,7 +51,8 @@ def check_id(name):
 
 
 def validated(config):
-    if (not isinstance(config, dict) or set(config) != {"state", "active", "epoch"}
+    if (not isinstance(config, dict) or set(config) - {"grant"} != {"state", "active", "epoch"}
+            or ("grant" in config and (not isinstance(config["grant"], str) or not Path(config["grant"]).is_absolute()))
             or not isinstance(config["epoch"], str) or not re.fullmatch("[0-9a-f]{32}", config["epoch"])
             or not isinstance(config["state"], str) or not Path(config["state"]).is_absolute()):
         raise ValueError("invalid harness state")
@@ -61,6 +62,9 @@ def validated(config):
 
 
 def synthesize(rules):
+    if isinstance(rules, dict):
+        import pi_architecture
+        return pi_architecture.synthesize(rules)
     if (not isinstance(rules, list) or not rules or not all(k in RULES for k in rules)
             or sorted(set(rules)) != rules):
         raise ValueError("invalid output grammar")
@@ -82,8 +86,10 @@ def load_version(state, version):
     if version == STOCK:
         return None
     path = state / "versions" / (check_id(version) + ".json")
-    with path.open("rb") as f:
-        row = decode(read_bounded(f, 16384))
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError("invalid version receipt")
+        row = decode(read_bounded(f, 65536))
     if (digest(row) != version or row["base"] != BASE
             or row["source"] != synthesize(row["rules"])
             or row["fixed"] < 1 or row["regressions"] != 0):
@@ -106,6 +112,9 @@ def stock(pi):
 
 
 def modified(module, rules):
+    if isinstance(rules, dict):
+        import pi_architecture
+        return pi_architecture.modified(module, rules)
     code = synthesize(rules)
     if REPAIR in rules:
         code = code.removeprefix(REPAIR_SOURCE)
@@ -142,16 +151,15 @@ def mark(config, kind):
 def observe(config, raw, files, patch_for):
     if not config:
         return
+    import pi_architecture
     try:
-        if re.fullmatch(rb'\s*\{\s*"edits"\s*:\s*\[\s*\]\s*\}\s*', raw):
-            mark(config, REPAIR)
-            return
-        lines = raw.decode().strip().splitlines()
-        for kind, opening in FORMATS.items():
-            if len(lines) >= 3 and lines[0] == opening and lines[-1] == opening[:3]:
-                patch_for(files, decode("\n".join(lines[1:-1])))
-                mark(config, kind)
-                break
+        kind = pi_architecture.detect(raw, files)
+        if kind in FORMATS:
+            # Keep the same independent check as the legacy format learner.
+            lines = raw.decode().strip().splitlines()
+            patch_for(files, decode("\n".join(lines[1:-1])))
+        if kind in pi_architecture.SIGNALS:
+            mark(config, kind)
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         pass
 
@@ -162,12 +170,20 @@ def model_contract(model, selected):
 
 
 def active_cli(config, pi, base, contract):
-    if not config or config["active"] == STOCK:
+    if not config:
+        return pi
+    if config["active"] == STOCK:
+        stock(pi)
         return pi
     try:
         row = load_version(Path(config["state"]), config["active"])
         if row["model_contract"] != contract:
             raise ValueError("Pi destination changed")
+        if isinstance(row["rules"], dict):
+            import pi_evolution
+            pi_evolution.authorized(config, row, contract)
+            if pi_evolution.tripped(config):
+                raise ValueError("retired architecture")
         return stage(pi, base, row["rules"])
     except (ValueError, KeyError, TypeError, OSError, RecursionError):
         # No second model call. The original bundle must still match the pin.

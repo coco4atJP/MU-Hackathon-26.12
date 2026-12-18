@@ -38,6 +38,8 @@ struct Config {
     #[serde(default)]
     swarm: Vec<swarm::Seat>,
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    browser: bool,
 }
 
 #[derive(Deserialize)]
@@ -228,14 +230,58 @@ impl Git<'_> {
         Ok(files)
     }
 
-    fn check(&self, exe: &Path, issue: &Value, limit: Duration) -> Result<Option<String>> {
+    // Browser discovery reads raw blobs. checkout-index can transform them
+    // (e.g. working-tree-encoding or EOL attributes). Never certify different
+    // bytes from the ones that will be observed on the next integration sweep.
+    fn verify_browser_export(&self, root: &Path) -> Result<()> {
+        let index = self.git(&["ls-files", "--stage", "-z"])?;
+        let mut files = Vec::new();
+        for entry in index.split_terminator('\0') {
+            let (meta, path) = entry.split_once('\t').context("invalid index")?;
+            let mut fields = meta.split_whitespace();
+            ensure!(
+                matches!(fields.next(), Some("100644" | "100755")),
+                "browser requires regular files"
+            );
+            let oid = fields.next().context("missing blob id")?;
+            let file = root.join(path);
+            ensure!(file.symlink_metadata()?.is_file(), "missing exported file");
+            files.push((file, oid));
+        }
+        for group in files.chunks(32) {
+            let mut args = vec!["hash-object", "--no-filters", "--"];
+            for (path, _) in group {
+                args.push(path.to_str().context("non-UTF-8 product path")?);
+            }
+            let hashes = self.git(&args)?;
+            ensure!(
+                hashes.lines().eq(group.iter().map(|(_, oid)| *oid)),
+                "browser export differs from product blobs"
+            );
+        }
+        Ok(())
+    }
+
+    fn check(
+        &self,
+        exe: &Path,
+        issue: &Value,
+        limit: Duration,
+        replay: Option<(&str, &str)>,
+    ) -> Result<Option<String>> {
         let tree = tempfile::tempdir()?;
         let prefix = format!(
             "--prefix={}/",
             tree.path().to_str().context("invalid directory")?
         );
         self.git(&["checkout-index", "--all", &prefix])?;
-        let (passed, out) = invoke(exe, tree.path(), json!({"issue":issue}), limit)?;
+        let mut request = json!({"issue":issue});
+        if let Some((base, phase)) = replay {
+            self.verify_browser_export(tree.path())?;
+            request["base"] = json!(base);
+            request["phase"] = json!(phase);
+        }
+        let (passed, out) = invoke(exe, tree.path(), request, limit)?;
         if passed {
             return Ok(None);
         }
@@ -566,7 +612,19 @@ fn deliver(
     let local = Git(scratch.path());
     stage(&source, &local, &base)?;
     let files = local.files(&cfg.paths)?;
-    if local.check(&check, issue, limit)?.is_none() {
+    ensure!(
+        cfg.browser || issue.get("browser").is_none(),
+        "browser evidence requires replay"
+    );
+    if local
+        .check(
+            &check,
+            issue,
+            limit,
+            cfg.browser.then_some((&base, "baseline")),
+        )?
+        .is_none()
+    {
         return Ok(
             json!({"state":"unreproduced","base":base,"feedback":{"code":"baseline-passed"}}),
         );
@@ -642,7 +700,12 @@ fn deliver(
         {
             return Ok(Err(outcome("review-rejected", "runtime-precheck")));
         }
-        if let Some(code) = local.check(&check, issue, limit)? {
+        if let Some(code) = local.check(
+            &check,
+            issue,
+            limit,
+            cfg.browser.then_some((&base, "candidate")),
+        )? {
             return Ok(Err(outcome("test-failed", &code)));
         }
         if let Some(exe) = &reviewer {

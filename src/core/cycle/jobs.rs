@@ -569,6 +569,20 @@ pub(super) fn dispatch(
         params![j.id,r.area,r.code,n,saved,now()])?;
     intake::attach_job(&tx, &j.id, &j.evidence)?;
     intake::direct(&tx, &j.id, &j.evidence, &mut issue)?;
+    // Bind replay to this issue's evidence, never to the most recent unrelated probe.
+    let observation: Option<String> = tx
+        .query_row(
+            "SELECT json_extract(detail,'$.browser') FROM cycle_evidence
+         WHERE source='probe' AND area=? AND code=? AND evidence IN (SELECT value FROM json_each(?))
+           AND json_type(detail,'$.browser')='object'
+         ORDER BY id DESC LIMIT 1",
+            params![r.area, r.code, serde_json::to_string(&j.evidence)?],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(data) = observation {
+        issue["browser"] = serde_json::from_str(&data)?;
+    }
     tx.execute(
         "INSERT OR REPLACE INTO cycle_attempts VALUES(?,?,?,'running','{}',?)",
         params![j.id, n, persona, now()],

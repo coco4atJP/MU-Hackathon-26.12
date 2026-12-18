@@ -443,7 +443,7 @@ fn render_kinetic_flow_svg(out: &mut String, s: &Value, replay: &Value, lan: boo
     <circle cx="8" cy="66" r="4.5" fill="#00b368"/>
     <text x="17" y="70" fill="#111316" font-size="10.5" font-weight="800">製品不具合</text>
     <circle cx="84" cy="66" r="4.5" fill="#1b5cff"/>
-    <text x="93" y="70" fill="#111316" font-size="10.5" font-weight="800">操作シグナル</text>
+    <text x="93" y="70" fill="#111316" font-size="10.5" font-weight="800">操作・探索</text>
     <circle cx="170" cy="66" r="4.5" fill="#8b5cf6"/>
     <text x="179" y="70" fill="#111316" font-size="10.5" font-weight="800">合成RSI</text>
     <circle cx="234" cy="66" r="4.5" fill="#ff4d1a"/>
@@ -492,14 +492,14 @@ fn render_kinetic_flow_svg(out: &mut String, s: &Value, replay: &Value, lan: boo
   </g>
 
   <!-- ==================== LOWER COBALT FRICTION BYPASS ==================== -->
-  <g class="station-hit" data-inspect="issues" data-filter="friction" role="button" tabindex="0" aria-label="操作シグナルでIssueを絞込">
+  <g class="station-hit" data-inspect="issues" data-filter="signals" role="button" tabindex="0" aria-label="操作シグナルと自動探索でIssueを絞込">
     <path d="M 632 342 C 674 342, 674 398, 720 398" stroke="#111316" stroke-width="20" fill="none"/>
     <path d="M 632 342 C 674 342, 674 398, 720 398" stroke="#1b5cff" stroke-width="13" fill="none"/>
     <path d="M 632 342 C 674 342, 674 398, 720 398" stroke="#bae6fd" stroke-width="3.2" fill="none" class="stream-cobalt"/>
     <!-- 2.5D Cobalt Pocket -->
     <rect x="724" y="362" width="154" height="72" rx="10" fill="#111316"/>
     <rect class="hit-outline" x="720" y="358" width="154" height="72" rx="10" fill="#ffffff" stroke="#1b5cff" stroke-width="2.6"/>
-    <text x="797" y="381" text-anchor="middle" fill="#111316" font-size="11.5" font-weight="900">操作シグナル · 要調査</text>
+    <text x="797" y="381" text-anchor="middle" fill="#111316" font-size="11.5" font-weight="900">操作・探索の記録</text>
     <text id="sub-investigate" x="797" y="415" text-anchor="middle" fill="#1b5cff" font-size="28" font-weight="900" class="mono">{investigate}</text>
   </g>
 
@@ -804,6 +804,7 @@ fn render_right_rail(
             out,
             r#"<button type="button" class="hw-tab is-active" role="tab" aria-selected="true" data-tab="issues" aria-label="ローカル Issue"><span class="hw-tab-dot"></span><span>ISSUE</span><span class="hw-tab-count" id="issues-count">{}</span></button>
     <button type="button" class="hw-tab" role="tab" aria-selected="false" data-tab="swarm" aria-label="Swarm 掲示板と実行イベント"><span class="hw-tab-dot"></span><span>SWARM</span><span class="hw-tab-count" id="events-count">{}</span></button>
+    <button type="button" class="hw-tab" role="tab" aria-selected="false" data-tab="browser" aria-label="画面探索の履歴" id="browser-tab"><span class="hw-tab-dot"></span><span>画面探索</span></button>
     <button type="button" class="hw-tab" role="tab" aria-selected="false" data-tab="rsi" aria-label="RSI差分"><span class="hw-tab-dot"></span><span>RSI差分</span><span class="hw-tab-count" id="rsi-count">{}</span></button>"#,
             issue_slice.len(),
             s["cycle_board"]["total"]
@@ -822,7 +823,7 @@ fn render_right_rail(
       <div class="chip-filters" role="tablist" aria-label="Issue種別フィルタ">
         <button type="button" class="filter-chip active" role="tab" aria-selected="true" data-filter="all">すべて</button>
         <button type="button" class="filter-chip" role="tab" aria-selected="false" data-filter="product">製品</button>
-        <button type="button" class="filter-chip" role="tab" aria-selected="false" data-filter="friction">操作</button>
+        <button type="button" class="filter-chip" role="tab" aria-selected="false" data-filter="signals">操作・探索</button>
       </div>
       <label class="dark-search" aria-label="領域・症状で絞込">
         "#,
@@ -854,6 +855,11 @@ fn render_right_rail(
                 } else {
                     ICON_BUG
                 };
+                let source = if kind == "agent-tester" {
+                    "自動探索 · "
+                } else {
+                    ""
+                };
                 let search_blob = escape(&format!(
                     "{area_raw} {code_raw} {state_raw} {}",
                     ev_ids.join(" ")
@@ -863,7 +869,7 @@ fn render_right_rail(
                     out,
                     r#"<article class="ticket-card" data-kind="{}" data-search="{search_blob}">
   <div class="ticket-top">
-    <div class="ticket-id">{icon}<div><div class="ticket-area">{}</div><div class="ticket-code">{}</div></div></div>
+    <div class="ticket-id">{icon}<div><div class="ticket-area">{source}{}</div><div class="ticket-code">{}</div></div></div>
     <span class="{badge_cls}">{}</span>
   </div>
   <div class="ticket-ev"><span class="ev-label">根拠イベント</span>"#,
@@ -957,7 +963,19 @@ fn render_right_rail(
         out.push_str("</div></div>");
     }
 
-    // Pane 3: RSI Before/After Diff Inspector (available in BOTH Local and LAN!)
+    if !lan {
+        let _ = write!(
+            out,
+            r#"<section id="browser-runs" class="inspector-pane" data-pane="browser" aria-labelledby="browser-title" data-initial="{}">
+      <div class="browser-heading"><h2 id="browser-title">ブラウザの操作履歴</h2><small>最新20件</small></div>
+      <p id="browser-empty" hidden>画面探索の記録はまだありません。セットアップで「browser」か「usability」を選ぶか、既存製品の入口 HTML を指定して巡回を開始してください。</p>
+      <ol id="browser-history" class="card-stack" aria-label="新しい順の探索記録"></ol>
+    </section>"#,
+            escape(&s["browser_history"].to_string())
+        );
+    }
+
+    // RSI Before/After Diff Inspector (available in BOTH Local and LAN!)
     let rsi_active = if lan { " is-active" } else { "" };
     let _ = write!(
         out,
@@ -1461,6 +1479,67 @@ mod tests {
         assert!(lan.get("rsi_history").is_none());
         let html = render(&lan, None, &replay, true, "");
         assert!(!html.contains(r#"id="rsi-live""#) && html.contains("合成リプレイ"));
+        Ok(())
+    }
+
+    #[test]
+    fn browser_runs_expose_only_bounded_local_observations() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let c = core::db(&path)?;
+        assert_eq!(snapshot(&path, "")?["browser_history"], json!([]));
+        c.execute_batch(
+            "CREATE TABLE cycle_browser_runs(
+            id INTEGER PRIMARY KEY, at INTEGER, probe TEXT, area TEXT, code TEXT,
+            state TEXT, detail TEXT, event_id TEXT)",
+        )?;
+        let add = |state: &str, detail: Value| {
+            c.execute(
+                "INSERT INTO cycle_browser_runs(at,probe,area,code,state,detail,event_id)
+                 VALUES(42,'private-mark','editor','save',?,?,'private-mark')",
+                rusqlite::params![state, detail.to_string()],
+            )
+        };
+        let run = json!({"reason":"small-target","steps":2,"states":3,"trace":"private-mark",
+                         "actions":["fill","click"],"improvement":true,"observed":24,"limit":44,
+                         "url":"private-mark"});
+        for _ in 0..22 {
+            add("improvement", run.clone())?;
+        }
+        let local = snapshot(&path, "")?;
+        let rows = local["browser_history"].as_array().unwrap();
+        assert_eq!(rows.len(), 20);
+        assert_eq!(rows[19]["id"], 3);
+        assert_eq!(
+            rows[0],
+            json!({"id":22,"at":42,"area":"editor","code":"save",
+            "state":"improvement","reported":true,"states":3,"actions":["fill","click"],
+            "reason":"small-target","observed":24,"limit":44})
+        );
+        let mut invalid = run.clone();
+        invalid["reason"] = json!("private-mark");
+        add("passed", invalid.clone())?;
+        invalid["actions"][0] = json!("private-mark");
+        add("finding", invalid)?;
+        add("private-mark", run)?;
+        add(
+            "verified",
+            json!({"actions":["click"],"states":1,"steps":2}),
+        )?;
+        add("unavailable", json!({"raw":"private-mark"}))?;
+        let local = snapshot(&path, "")?;
+        let rows = &local["browser_history"];
+        assert_eq!(rows[0]["state"], "unavailable");
+        assert!(rows[0].get("actions").is_none());
+        assert_eq!(rows[1]["state"], "passed");
+        assert!(rows[1].get("reason").is_none());
+        assert!(!local.to_string().contains("private-mark"));
+        let replay = core::demo()?;
+        let html = render(&local, None, &replay, false, "");
+        assert!(html.contains(r#"id="browser-runs""#) && !html.contains("private-mark"));
+        let lan = snapshot_for(&path, "", true)?;
+        assert!(lan.get("browser_history").is_none());
+        assert!(!render(&lan, None, &replay, true, "").contains(r#"id="browser-runs""#));
         Ok(())
     }
 

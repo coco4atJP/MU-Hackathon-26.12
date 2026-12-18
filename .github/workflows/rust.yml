@@ -76,6 +76,11 @@ jobs:
           python3 tests/resident-swarm-smoke.py
           python3 tests/setup-smoke.py
           python3 tests/harness-rsi-smoke.py
+      - name: Exercise Pi graph redesign, rollback and browser-driven improvement
+        run: |
+          python3 tests/pi-architecture-smoke.py
+          python3 tests/harness-evolution-smoke.py
+          python3 tests/browser-cycle-smoke.py
       - name: Check board claims, reorganization and independent audit
         run: |
           python3 tests/board-smoke.py

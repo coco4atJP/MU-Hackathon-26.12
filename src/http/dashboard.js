@@ -80,7 +80,7 @@
   }
 
   function switchTab(tabName) {
-    if (isLan && (tabName === "issues" || tabName === "swarm")) {
+    if (isLan && tabName !== "laninfo") {
       tabName = "rsi";
     }
     state.tab = tabName;
@@ -115,7 +115,8 @@
       const kind = card.dataset.kind || "";
       const haystack = (card.dataset.search || "").toLowerCase();
       const show =
-        (state.filter === "all" || kind === state.filter) &&
+        (state.filter === "all" || kind === state.filter ||
+          (state.filter === "signals" && (kind === "friction" || kind === "agent-tester"))) &&
         (!q || haystack.includes(q));
       card.classList.toggle("hidden-row", !show);
       if (show) visible += 1;
@@ -306,7 +307,7 @@
       const textBox = document.createElement("div");
       const areaEl = document.createElement("div");
       areaEl.className = "ticket-area";
-      areaEl.textContent = area;
+      areaEl.textContent = kind === "agent-tester" ? "自動探索 · " + area : area;
       const codeEl = document.createElement("div");
       codeEl.className = "ticket-code";
       codeEl.textContent = code;
@@ -588,6 +589,88 @@
       : "掲示板の更新待ち";
   }
 
+  let lastBrowserHistory;
+  function renderBrowserHistory(history) {
+    const list = $("browser-history");
+    if (!list || isLan) return;
+    const rows = Array.isArray(history) ? history : [];
+    const key = JSON.stringify(rows);
+    if (key === lastBrowserHistory) return;
+    lastBrowserHistory = key;
+    const labels = {
+      finding: "不具合を検出", improvement: "改善候補", passed: "異常なし",
+      unavailable: "検査できず", verified: "再検証に合格",
+    };
+    const actions = {
+      fill: "入力", type: "文字入力", press: "キー操作", click: "クリック",
+      check: "チェック", select: "選択", reload: "再読み込み",
+    };
+    const reasons = {
+      "page-error": ["ページ内のエラー"], invariant: ["期待した画面と不一致"],
+      "small-target": ["操作領域の短辺", "px", "以上"],
+      "missing-label": ["操作要素の名前"],
+      "extra-steps": ["完了までの操作", "回", "以下"],
+    };
+    const make = (tag, text) => {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      return el;
+    };
+    const tab = $("browser-tab");
+    tab.dataset.state = rows[0]?.state || "";
+    tab.title = rows.length ? "直近の探索　" + labels[rows[0].state] : "画面探索の記録はまだありません";
+    $("browser-empty").hidden = !!rows.length;
+    // Keep an operator's selected trace open while new runs arrive.
+    const open = new Set([...list.querySelectorAll("details[open]")].map(el => el.dataset.id));
+    const focused = document.activeElement?.closest("#browser-history details")?.dataset.id;
+    list.replaceChildren(...rows.map((item, index) => {
+      const row = document.createElement("li");
+      row.dataset.state = item.state;
+      const panel = document.createElement("details");
+      panel.dataset.id = String(item.id);
+      panel.open = open.has(panel.dataset.id) || (!index && !open.size && !list.childElementCount);
+      const summary = document.createElement("summary");
+      const timestamp = formatUtcFull(item.at);
+      const time = make("time", timestamp.slice(5));
+      time.title = timestamp;
+      time.dateTime = new Date(item.at * 1000).toISOString();
+      summary.append(make("strong", labels[item.state]), time, make("b", item.area + " / " + item.code));
+      const info = reasons[item.reason];
+      if (info) {
+        const [name, unit, goal] = info;
+        let metric = "";
+        if (item.reason === "missing-label" && [0, 1].includes(item.observed)) {
+          metric = item.observed ? "　あり" : "　なし（名前が必要）";
+        } else if (unit && Number.isInteger(item.observed) && Number.isInteger(item.limit)) {
+          metric = "　" + item.observed + unit + "（目標 " + item.limit + unit + goal + "）";
+        }
+        summary.append(make("p", name + metric));
+      }
+      panel.append(summary);
+      if (item.state === "unavailable") {
+        panel.append(make("p", "検査が完了しませんでした。ブラウザと製品の設定を確認してください。"));
+      } else {
+        if (item.state === "verified") {
+          panel.append(make("p", item.reason === "extra-steps"
+            ? "同じ操作対象で手順を短縮し、完了条件と操作回数の目標を満たしました。"
+            : "同じ操作の再実行と新たな探索の両方で合格しました。"));
+        }
+        const metadata = "手順 " + item.actions.length + " 操作 · 探索 " + item.states + " 状態" + (item.reported ? " · 新規報告" : "");
+        panel.append(make("p", metadata));
+        const steps = document.createElement("ol");
+        steps.setAttribute("aria-label", "実行した操作の順序");
+        for (const action of item.actions) steps.append(make("li", actions[action]));
+        if (steps.childElementCount) panel.append(steps);
+      }
+      row.append(panel);
+      return row;
+    }));
+    if (focused) {
+      const match = [...list.querySelectorAll("details")].find(el => el.dataset.id === focused);
+      match?.querySelector("summary").focus({ preventScroll: true });
+    }
+  }
+
   function renderRsiHistory(history) {
     const list = $("rsi-changes");
     if (!list || isLan) return;
@@ -718,6 +801,7 @@
     if (!isLan) {
       renderCycle(s.cycle);
       renderRsiHistory(s.rsi_history);
+      renderBrowserHistory(s.browser_history);
       updateIntakeManifold(s.feedback_ports);
       updateBeltCapsules(s.issue_items);
       renderIssues(s.issue_items);
@@ -1016,8 +1100,8 @@
         switchTab("issues");
         if (filter) setFilter(filter);
         reactMascot(
-          filter === "friction"
-            ? "操作シグナル!"
+          filter === "signals"
+            ? "操作と探索の記録!"
             : filter === "product"
             ? "不具合チェック!"
             : "ぜんぶ表示!",
@@ -1100,6 +1184,13 @@
     delete panel.dataset.initial;
     renderBoard(board);
     if (board && !afterCursor) state.tab = "swarm";
+  }
+  const browserPanel = $("browser-runs");
+  if (!isLan && browserPanel) {
+    const history = JSON.parse(browserPanel.dataset.initial);
+    delete browserPanel.dataset.initial;
+    renderBrowserHistory(history);
+    if (history?.length && !afterCursor) state.tab = "browser";
   }
   applySimMode("after", false);
   void refreshOperatorRequests();

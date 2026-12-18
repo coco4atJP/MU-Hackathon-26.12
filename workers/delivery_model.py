@@ -69,6 +69,23 @@ def valid_path(path):
 def task_data(request, role):
     issue = request["issue"]
     task = {"area": token(issue["area"]), "code": token(issue["code"])}
+    if "browser" in issue:
+        # Include the measured symptom, never the trace ID or page contents.
+        evidence = issue["browser"]
+        actions = evidence["actions"]
+        reason = evidence["reason"]
+        if (reason not in ("page-error", "invariant", "small-target", "missing-label", "extra-steps")
+                or not isinstance(actions, list) or len(actions) > 64
+                or any(a not in ("fill", "click", "select", "check", "reload", "type", "press") for a in actions)):
+            raise ValueError("invalid product observation")
+        symptom = {"reason": reason, "actions": actions}
+        if reason in ("small-target", "missing-label", "extra-steps"):
+            for name in ("observed", "limit"):
+                value = evidence[name]
+                if type(value) is not int or not 0 <= value <= 65535:
+                    raise ValueError("invalid usability measurement")
+                symptom[name] = value
+        task["browser"] = symptom
     if "directions" in issue:
         directions = issue["directions"]
         if not isinstance(directions, list) or not 1 <= len(directions) <= 5:

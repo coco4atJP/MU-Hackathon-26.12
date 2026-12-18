@@ -128,7 +128,7 @@ def endpoint(url, model, key, repo, decision=False):
 
 
 def wrapper(out, name, script, cfg, role=None, focus=None):
-    command = [sys.executable, "-I" if script == "grade_model.py" else "-B", str(WORKERS / script), "--config", str(out / cfg)]
+    command = [sys.executable, "-I" if script in ("grade_model.py", "browser_probe.py") else "-B", str(WORKERS / script), "--config", str(out / cfg)]
     if role:
         command += ["--role", role]
     if focus:
@@ -242,6 +242,140 @@ sys.exit(0 if tree in allowed else 1)
     write(out / "clock.jsonl", '{"event_id":"clock-1","source":"human","area":"clock","code":"unit"}\n')
 
 
+def browser_example(out, args):
+    require(not any((args.check, args.path, args.expected, args.browser_entry, args.browser_config)),
+            "画面サンプルの対象と検証条件は指定済みです")
+    ux = args.example == "usability"
+    repo = out / "notes"
+    repo.mkdir()
+    write(repo / "index.html", """<!doctype html>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Desk notes</title>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="style.css">
+<main><h1>Desk notes</h1>
+<label for="draft">下書き</label>
+<textarea id="draft" rows="5" placeholder="メモをここに入力"></textarea>
+<button id="save">保存</button> <output id="notice"></output>
+</main>
+<script src="notes.js"></script>
+<script src="app.js"></script></html>
+""")
+    write(repo / "notes.js", "const saveKey = 'draft';\n" if ux else "const saveKey = 'drfat';\n")
+    write(repo / "app.js", """const draft = document.querySelector('#draft');
+draft.value = localStorage.getItem('draft') || '';
+document.querySelector('#save').onclick = () => {
+  localStorage.setItem(saveKey, draft.value);
+  document.querySelector('#notice').textContent = '保存しました';
+};
+""")
+    write(repo / "base.css", """body { background: #faf8f3; color: #242944; font: 16px system-ui; }
+main { max-width: 36rem; margin: 9vh auto; padding: 2rem; }
+textarea { display: block; width: 100%; font: inherit; padding: 1rem; margin: 1rem 0; box-sizing: border-box; }
+button { background: #2c467f; color: white; padding: 0; border: 0; border-radius: 4px; }
+""")
+    size = 20 if ux else 56
+    write(repo / "style.css", f"#save {{ width: {size}px; height: {size}px; }}\n")
+    git(repo, "init", "--quiet", "-b", "main", "--template=")
+    git(repo, "add", "index.html", "notes.js", "app.js", "base.css", "style.css")
+    git(repo, "commit", "-q", "-m", "Desk notes")
+    args.repo, args.area, args.product = repo, "editor", "notes"
+    args.code, args.path = ("small-target", ["style.css"]) if ux else ("draft-lost", ["notes.js"])
+    args.expected = ("In style.css make the #save button at least 44px wide and 44px high. "
+                     "Keep the element, its styling and the draft save behavior." if ux else
+                     "In notes.js persist the draft using the same localStorage key 'draft' for both "
+                     "saving and reading. After saving and reloading, the exact original text must remain.")
+    args.browser_entry = "index.html"
+    options = dict(invariant=dict(after="#save", selector="#draft", value="Factory QA"), reload=True, maxSteps=6)
+    if ux:
+        options["usability"] = dict(minTarget=44)
+    return options
+
+
+def browser_binary(node, requested):
+    if requested:
+        return Path(requested).expanduser().resolve(strict=True)
+    # Workers run with an empty HOME. Resolve Playwright's actual installation
+    # once, including CI installations that only contain the headless shell.
+    location = subprocess.check_output([node, "-p", "require('playwright').chromium.executablePath()"],
+                                       cwd=ROOT / "tester", text=True, timeout=8).strip()
+    chrome = Path(location)
+    if chrome.is_file():
+        return chrome.resolve()
+    for ancestor in chrome.parents:
+        version = re.fullmatch("chromium-([0-9]+)", ancestor.name)
+        if version:
+            shell = ancestor.parent / ("chromium_headless_shell-" + version[1])
+            for name in ("chrome-headless-shell", "headless_shell"):
+                for path in shell.glob("*/" + name):
+                    if path.is_file():
+                        return path.resolve()
+    raise ValueError("Chromium を --chrome で指定するか tester/node_modules/.bin/playwright install chromium を実行してください")
+
+
+def dexter_endpoint(url):
+    target = urlsplit(url)
+    require(bool(re.fullmatch(r"ws://(?:[0-9.]+|\[::1\]):[1-9][0-9]{0,4}/ws", url))
+            and target.hostname and ipaddress.ip_address(target.hostname).is_loopback
+            and target.port, "Dexter にはループバック IP の ws://127.0.0.1:8765/ws 形式を使ってください")
+    return url
+
+
+def browser_setup(out, args, options):
+    require(not args.check, "ブラウザ検証と --check は併用できません")
+    node = shutil.which("node")
+    require(node and (ROOT / "tester/node_modules/playwright/index.mjs").is_file(),
+            "Node.js と npm ci --prefix tester --ignore-scripts が必要です")
+    require(isinstance(options, dict) and "chrome" not in options and "dexter" not in options,
+            "実行ファイルと Dexter の接続先は --chrome と --dexter でのみ指定できます")
+    require(options.get("entry", args.browser_entry) == args.browser_entry, "ブラウザの入口が一致しません")
+    chrome = browser_binary(node, args.chrome)
+    options.update(entry=args.browser_entry, chrome=str(chrome))
+    if args.dexter:
+        options["dexter"] = dexter_endpoint(args.dexter)
+    write(out / "browser.json", dict(node=str(Path(node).resolve()), options=options,
+                                      repo=str(args.repo), area=args.area, code=args.code))
+    (out / "browser-traces").mkdir(mode=0o700)
+    for role in ("probe", "check", "inspect"):
+        wrapper(out, "browser-" + role, "browser_probe.py", "browser.json", role)
+    args.check = out / "browser-check"
+
+
+def browser_doctor(out, repo, route, loop, revision):
+    spec = load(out / "browser.json")
+    probe, = loop["probes"]
+    require(spec["repo"] == str(repo) and probe["browser"] and probe["worker"] == "browser-probe"
+            and probe["id"] == "browser" and all(spec[k] == route[k] == probe[k] for k in ("area", "code")),
+            "ブラウザの作業ルートと製品が一致しません")
+    options = spec["options"]
+    traces = out / "browser-traces"
+    require(traces.is_dir() and not traces.is_symlink() and not traces.stat().st_mode & 0o077,
+            "browser-traces の権限は 700 にしてください")
+    for path in (Path(spec["node"]), Path(options["chrome"])):
+        executable(path)
+        require(path.is_absolute() and repo not in path.resolve().parents,
+                "製品の外の Node.js と Chromium を指定してください")
+    for role in ("probe", "check", "inspect"):
+        executable(out / ("browser-" + role))
+    if "dexter" in options:
+        dexter_endpoint(options["dexter"])
+        require((ROOT / "tester/dexter.mjs").is_file(), "Dexter アダプターが必要です")
+    with tempfile.TemporaryDirectory() as temp:
+        config = Path(temp).resolve() / "options.json"
+        write(config, options)
+        result = subprocess.run([spec["node"], ROOT / "tester/explorer.mjs", "--validate", "--config", config],
+                                cwd=temp, env={"PATH": os.environ["PATH"], "HOME": temp},
+                                capture_output=True, timeout=10)
+        require(result.returncode == 0, "ブラウザ探索の設定と tester の Playwright を確認してください")
+    entry = options["entry"]
+    tracked = git(repo, "ls-tree", revision or BRANCH, "--", entry)
+    require(tracked.startswith(("100644 blob ", "100755 blob ")),
+            "ブラウザの入口にはコミット済みの HTML が必要です")
+    print(f"  Chromium で {entry} を探索　{shlex.quote(str(out / 'run'))} browse")
+    if "dexter" in options:
+        print("  Dexter に画面と対象名を送りクリック位置を推定　" + options["dexter"])
+
+
 def commands(out):
     cmd = shlex.join([str(BIN / "factory"), "--db", str(out / "factory.sqlite3")])
     cfg = shlex.quote(str(out / "loop.json"))
@@ -250,6 +384,9 @@ def commands(out):
     if (out / "clock.jsonl").is_file():
         actions["report"] = "collect < " + shlex.quote(str(out / "clock.jsonl"))
     choices = "".join(f"  {name}) exec {cmd} {opts} ;;\n" for name, opts in actions.items())
+    if (out / "browser.json").is_file():
+        choices += f'  browse) exec {shlex.quote(str(out / "browser-inspect"))} ;;\n'
+        actions["browse"] = None
     launcher = shlex.join([sys.executable, str(Path(__file__).resolve()), "supervised", str(out)])
     choices += f'  supervised) shift; exec {launcher} "$@" ;;\n'
     write(out / "run", '#!/bin/sh\nset -eu\numask 077\ncase "${1:-}" in\n' + choices +
@@ -376,9 +513,11 @@ def doctor(out, create=False):
         required.extend(["grade_model.py", "issue_decision_model.py"])
     if "swarm" in delivery:
         required.append("resident_model.py")
+    if delivery.get("browser"):
+        required.append("browser_probe.py")
     uses_pi = (out / "pi-agent").exists() or (out / "pi.json").exists()
     if uses_pi:
-        required.extend(["runtime_pi.py", "pi_harness.py"])
+        required.extend(["runtime_pi.py", "pi_harness.py", "pi_architecture.py", "pi_evolution.py"])
     for name in required:
         require((WORKERS / name).is_file(), f"{name} が見つかりません")
     models = ["chat"] + [peer["id"] for peer in delivery.get("swarm", [])]
@@ -421,6 +560,9 @@ def doctor(out, create=False):
         executable(Path(loop["triage"]["worker"]))
         require((out / loop["triage"]["signal_map"]).is_file(), "分類設定がありません")
     revision = verify_scope(repo, delivery["paths"], create)
+    if delivery.get("browser"):
+        require(check == out / "browser-check", "ブラウザの独立検証設定を確認してください")
+        browser_doctor(out, repo, route, loop, revision)
     if create:
         # Bind the empty DB to its product before the first dashboard request.
         # Board listing never dispatches a job or calls a model.
@@ -447,9 +589,13 @@ def doctor(out, create=False):
     if uses_pi:
         harness = shlex.join([sys.executable, str(ROOT / "scripts/harness-rsi.py"), "--config", str(out / "pi.json")])
         if "harness" not in pi:
-            print(f"固定版 Pi の改善を有効化（任意）　{harness} init --state {shlex.quote(str(out / 'harness'))}")
-        else:
-            print(f"Pi の改善状況　{harness} status")
+            print(f"固定版 Pi の観測を開始（任意・初回のみ）　{harness} init --state {shlex.quote(str(out / 'harness'))}")
+        print(f"Pi の改善状況　{harness} status")
+        grant = out / "graph-grant"
+        if not grant.exists():
+            print(f"構造変更の自動採用を許可（任意・提案ごとに追加推論最大 2 回）　"
+                  f"{harness} grant --out {shlex.quote(str(grant))} --max-extra-turns 2")
+        print(f"許可後に別端末で再設計を常駐　{harness} evolve --grant {shlex.quote(str(grant))} --watch")
 
 
 def wizard(args):
@@ -458,8 +604,10 @@ def wizard(args):
 
     print("製品ファイルと差分は実行時にモデルに送ります。鍵は値を貼らずファイルの場所を指定してください。")
     print("設定時に製品の factory/integration を作成または再利用します。作業ツリーは切り替えません。")
-    args.repo = ask("既存製品の Git ルート（空欄なら時計サンプル）")
-    if not args.repo:
+    args.repo = ask("既存製品の Git ルート（空欄は時計、browser は画面探索、usability は使いやすさの改善）")
+    if args.repo in ("browser", "usability"):
+        args.example, args.repo = args.repo, None
+    elif not args.repo:
         args.example = "clock"
     else:
         args.product = ask("製品 ID", args.product)
@@ -467,8 +615,15 @@ def wizard(args):
         args.code = ask("症状 ID", args.code)
         args.path = ask("対象ファイル（製品ルートから、複数は空白区切り）").split()
         args.expected = ask("期待する動作")
-        args.check = ask("製品の外にある検証プログラムのパス")
-    args.out = ask("新しい設定ディレクトリ", "../clock-factory" if args.example else "../product-factory")
+        args.check = ask("製品の外にある検証プログラムのパス（静的 Web 画面の自動探索は browser）")
+        if args.check == "browser":
+            args.check = None
+            args.browser_entry = ask("入口 HTML", "index.html")
+            args.browser_config = ask("画面の検証条件ファイル（任意）")
+    if args.browser_entry or args.example in ("browser", "usability"):
+        args.chrome = ask("Chromium のパス（空欄なら Playwright から検出）")
+        args.dexter = ask("Dexter のローカル WebSocket URL（任意）")
+    args.out = ask("新しい設定ディレクトリ", "../" + (args.example or "product") + "-factory")
     args.url = ask("Chat Completions URL", args.url)
     args.model = ask("モデル名", "local-coder")
     args.key_file = ask("鍵ファイル（認証不要なら空欄）")
@@ -489,7 +644,7 @@ def wizard(args):
 
 
 def init(args):
-    require(args.out and (args.example or args.repo), "--out と、--repo または --example clock が必要です")
+    require(args.out and (args.example or args.repo), "--out と、--repo または --example が必要です")
     path = Path(args.out).expanduser()
     require(not path.exists() and not path.is_symlink(), "設定先は未作成のディレクトリを指定してください")
     out = path.resolve()
@@ -498,10 +653,20 @@ def init(args):
         require(args.repo not in out.parents and args.repo != out, "設定先は製品リポジトリの外に置いてください")
     out.mkdir(mode=0o700, parents=True)
     try:
-        if args.example:
+        if args.example in ("browser", "usability"):
+            options = browser_example(out, args)
+        elif args.example:
+            require(not args.browser_entry, "時計サンプルはブラウザ探索に対応していません")
             example(out, args)
+        elif args.browser_entry:
+            options = load(Path(args.browser_config).expanduser()) if args.browser_config else {}
+        if args.browser_entry:
+            browser_setup(out, args, options)
+        else:
+            require(not any((args.chrome, args.browser_config, args.dexter)),
+                    "ブラウザの設定には --browser-entry が必要です")
         require(args.path and args.expected and args.expected.strip() and len(args.expected) <= 4096 and args.check,
-                "対象 --path、期待動作 --expected、検証プログラム --check を指定してください")
+                "--path、--expected と、--check または --browser-entry を指定してください")
         require(all(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", s) for s in (args.product, args.area, args.code)),
                 "ID は英小文字・数字で始まる 1〜64 文字（- と _ も可）です")
         (out / "control").mkdir()
@@ -509,6 +674,10 @@ def init(args):
         loop = dict(product=args.product, control="control", routes=[route])
         delivery = dict(product=args.product, repo=str(args.repo), branch=BRANCH, paths=args.path,
                         check=str(Path(args.check).expanduser().resolve(strict=True)), timeout_secs=60)
+        if args.browser_entry:
+            route["personas"] = ["frontend", "accessibility" if "usability" in options else "storage"]
+            delivery.update(browser=True, timeout_secs=240 if args.dexter else 120)
+            loop["probes"] = [dict(id="browser", area=args.area, code=args.code, browser=True, worker="browser-probe")]
         connect(out, args, delivery, loop)
         write(out / "delivery.json", delivery)
         write(out / "loop.json", loop)
@@ -532,7 +701,7 @@ def main():
                          description="引数を省くと対話式です。初期化時に推論は行いません。",
                          epilog="例　python3 scripts/setup-factory.py init --example clock --out ../clock-factory --model local-coder")
     source = new.add_mutually_exclusive_group()
-    source.add_argument("--example", choices=["clock"], help="時計のテスト製品を新規作成")
+    source.add_argument("--example", choices=["clock", "browser", "usability"], help="時計・ノート保存・小さな操作対象のサンプル製品を作成")
     source.add_argument("--repo", help="既存製品の Git ルート")
     new.add_argument("--out", help="新しい設定ディレクトリ")
     new.add_argument("--product", default="product", help="製品 ID（既定 product）")
@@ -540,7 +709,12 @@ def main():
     new.add_argument("--code", default="bug", help="症状 ID（既定 bug）")
     new.add_argument("--path", action="append", help="編集を許す既存ファイル。複数回指定可能")
     new.add_argument("--expected", help="期待する動作")
-    new.add_argument("--check", help="独立した検証プログラムへのパス")
+    checks = new.add_mutually_exclusive_group()
+    checks.add_argument("--check", help="独立した検証プログラムへのパス")
+    checks.add_argument("--browser-entry", help="画面を操作して探索・再検証する入口 HTML（製品ルートから）")
+    new.add_argument("--browser-config", help="ブラウザ検証条件の JSON ファイル")
+    new.add_argument("--chrome", help="Chromium 実行ファイルのパス")
+    new.add_argument("--dexter", help="Dexter の WebSocket URL（ループバック IP のみ）")
     new.add_argument("--url", default=LOCAL, help="Chat Completions URL（既定 %(default)s）")
     new.add_argument("--model", help="開発モデル名（必須）")
     new.add_argument("--key-file", help="開発用の鍵ファイル（任意）")

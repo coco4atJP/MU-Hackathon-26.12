@@ -13,6 +13,7 @@ import tempfile
 
 from delivery_model import DIRECTIONS_RULES, PROPOSE, patch_for, task_data
 import pi_harness
+import pi_evolution
 from model_http import decode, read_bounded
 
 LIMIT = 256 * 1024
@@ -30,8 +31,11 @@ def settings(request):
         obj = decode(read_bounded(stream, 65536))
     if not isinstance(obj, dict):
         raise ValueError("invalid Pi configuration")
+    binding = pi_evolution.scope(obj) if "harness" in obj else None
     key_file = cfg.parent / obj.pop("key_file") if "key_file" in obj else None
     harness = pi_harness.validated(obj.pop("harness")) if "harness" in obj else None
+    if harness:
+        harness["_scope"] = binding
     if set(obj) != {"pi", "node", "pi_agent_dir", "model", "routes"}:
         raise ValueError("invalid Pi configuration")
     route = obj["routes"][task["area"] + "/" + task["code"]]
@@ -138,17 +142,25 @@ def main():
     try:
         cfg = settings(decode(read_bounded(sys.stdin.buffer, 1 << 20)))
         status = 21
-        raw = propose(*cfg)
-        status = 22
-        files = cfg[4]["task"]["files"]
         try:
+            raw = propose(*cfg)
+            status = 22
+            files = cfg[4]["task"]["files"]
             patch = patch_for(files, decode(raw))
-        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-            pi_harness.observe(cfg[6], raw, files, patch_for)
+            result = json.dumps(patch, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+            if len(result) > LIMIT:
+                raise ValueError("oversize patch")
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OSError,
+                subprocess.SubprocessError):
+            # A broken print session can fail before any reply reaches the
+            # validator. Retire it on repeated failures without resending.
+            pi_evolution.outcome(cfg[6], False)
+            if status == 22:
+                pi_harness.observe(cfg[6], raw, files, patch_for)
+                if cfg[4]["task"].get("previous"):
+                    pi_harness.mark(cfg[6], "retry-risk")
             raise
-        result = json.dumps(patch, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
-        if len(result) > LIMIT:
-            raise ValueError("oversize patch")
+        pi_evolution.outcome(cfg[6], True)
         sys.stdout.buffer.write(result)
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OSError,
             subprocess.SubprocessError):

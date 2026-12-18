@@ -62,7 +62,10 @@ def authorityFiles := [
   "src/core/cycle/runtime.rs", "src/core/cycle/runtime/evolution.rs", "src/core/delivery.rs",
   "src/core/delivery/audit.rs", "src/core/delivery/swarm.rs", "workers/grade_model.py",
   "workers/resident_model.py", "workers/pi_harness.py", "scripts/harness-rsi.py",
-  "runtime/pi/harness-eval.json", "scripts/setup-factory.py",
+  "runtime/pi/harness-eval.json", "runtime/pi/architecture-eval.json", "scripts/setup-factory.py",
+  "workers/pi_architecture.py", "workers/pi_evolution.py", "workers/browser_probe.py",
+  "tester/dexter.mjs", "tester/explorer.mjs", "tester/package.json", "tester/package-lock.json",
+  "runtime/pi/package.json", "runtime/pi/package-lock.json",
   "workers/runtime_wasm.py", "workers/runtime_wasm.mjs", "workers/runtime_model.py",
   "workers/runtime_decision.py", "workers/runtime_pi.py", "workers/model_http.py",
   "workers/issue_decision_model.py", "workers/audit_model.py", "workers/monitor_decision_model.py",
@@ -374,10 +377,139 @@ theorem outageStops (floor : Nat) (second : Option Nat) (approved permits : Bool
     gradeAllows (gradeResult floor .unavailable second) approved permits = false := by
   rfl
 
+-- A validated, acyclic session graph is unfolded at shared nodes. The only
+-- instructions in the language affect a private Pi session. Routing predicates
+-- can read the task at any time or inspect a draft once one exists.
+namespace Pi
+
+inductive Action where
+  | plan | propose | critic | replan | save | restore | unwrap
+  deriving FromJson
+
+inductive Program where
+  | emit
+  | step (action : Action) (rest : Program)
+  | branch (draftOnly : Bool) (yes no : Program)
+  deriving FromJson
+
+inductive Phase where
+  | start | planned | draft (saved : Bool) | critique (saved : Bool)
+
+def advance : Phase → Action → Option Phase
+  | .start, .plan => some .planned
+  | .start, .propose | .planned, .propose => some (.draft false)
+  | .draft s, .critic => some (.critique s)
+  | .critique s, .replan | .draft s, .replan | .draft s, .unwrap => some (.draft s)
+  | .draft _, .save | .draft true, .restore => some (.draft true)
+  | _, _ => none
+
+def mayBranch : Phase → Bool → Bool
+  | .draft _, _ => true
+  | .critique _, _ => false
+  | _, draftOnly => !draftOnly
+
+-- Count the worst additional cost on both arms, independently of which input
+-- will actually take the branch. Every incoming state is checked at joins.
+def extra : Action → Nat
+  | .plan | .critic | .replan => 1
+  | _ => 0
+
+def bound : Program → Phase → Option Nat
+  | .emit, .draft _ => some 0
+  | .emit, _ => none
+  | .step a rest, s =>
+    match advance s a with
+    | some t => (bound rest t).map (extra a + ·)
+    | none => none
+  | .branch draftOnly yes no, s =>
+    match mayBranch s draftOnly, bound yes s, bound no s with
+    | true, some y, some n => some (max y n)
+    | _, _, _ => none
+
+-- The stream of choices is arbitrary. If exhausted it selects the no arm.
+def trace : Program → List Bool → List Action
+  | .emit, _ => []
+  | .step a rest, choices => a :: trace rest choices
+  | .branch _ yes no, choices =>
+    if choices.headD false then trace yes choices.tail else trace no choices.tail
+
+def proposals : Action → Nat
+  | .propose => 1
+  | _ => 0
+
+def modelTurns : Action → Nat
+  | .plan | .propose | .critic | .replan => 1
+  | _ => 0
+
+def due : Phase → Nat
+  | .start | .planned => 1
+  | _ => 0
+
+theorem stepCost {s t : Phase} {a : Action} (ok : advance s a = some t) :
+    proposals a + due t = due s ∧ modelTurns a = proposals a + extra a := by
+  cases s with
+  | draft saved => cases saved <;> cases a <;> simp [advance] at ok <;> subst t <;> exact ⟨rfl, rfl⟩
+  | _ => cases a <;> simp [advance] at ok <;> subst t <;> exact ⟨rfl, rfl⟩
+
+def Legal (s : Phase) (budget : Nat) (actions : List Action) : Prop :=
+  (∃ saved, actions.foldlM advance s = some (.draft saved)) ∧
+  (actions.map proposals).sum = due s ∧
+  (actions.map modelTurns).sum ≤ due s + budget
+
+theorem allPaths (p : Program) (s : Phase) (budget : Nat)
+    (ok : bound p s = some budget) (choices : List Bool) :
+    Legal s budget (trace p choices) := by
+  induction p generalizing s budget choices with
+  | emit => cases s <;> simp [bound] at ok <;> simp [Legal, trace, due]
+  | step a rest ih =>
+    rw [bound] at ok
+    split at ok <;> try contradiction
+    rename_i t ha
+    cases hb : bound rest t with
+    | none => simp [hb] at ok
+    | some b =>
+      simp [hb] at ok
+      obtain ⟨⟨saved, finished⟩, one, turns⟩ := ih _ _ hb choices
+      obtain ⟨count, cost⟩ := stepCost ha
+      refine ⟨⟨saved, by simp [trace, List.foldlM_cons, ha, finished]⟩, ?_, ?_⟩ <;>
+        simp only [trace, List.map_cons, List.sum_cons] <;> omega
+  | branch draftOnly yes no lhs rhs =>
+    rw [bound] at ok
+    split at ok <;> try contradiction
+    rename_i y n _ hy hn
+    have relax {b : Nat} {acts : List Action} (h : Legal s b acts) (le : b ≤ budget) :
+        Legal s budget acts :=
+      ⟨h.1, h.2.1, Nat.le_trans h.2.2 (Nat.add_le_add_left le _)⟩
+    simp at ok
+    rw [trace]
+    split
+    · exact relax (lhs _ _ hy _) (by omega)
+    · exact relax (rhs _ _ hn _) (by omega)
+
+def authorized (p : Program) (grant : Nat) : Bool :=
+  grant ≤ 2 && (bound p .start).any (· ≤ grant)
+
+theorem authorizedPaths (p : Program) (grant : Nat) (ok : authorized p grant = true)
+    (choices : List Bool) :
+    let actions := trace p choices
+    (∃ saved, actions.foldlM advance .start = some (.draft saved)) ∧
+    (actions.map proposals).sum = 1 ∧
+    (actions.map modelTurns).sum ≤ 1 + grant ∧ 1 + grant ≤ 3 := by
+  cases h : bound p .start with
+  | none => simp [authorized, h] at ok
+  | some n =>
+    simp [authorized, h] at ok
+    obtain ⟨finish, one, turns⟩ := allPaths _ _ _ h choices
+    simp [due] at turns
+    exact ⟨finish, one, by omega, by omega⟩
+
+end Pi
+
 -- Reject accidental admissions and extra axioms, including those hidden in helpers.
 run_cmd do
   for name in [``admission, ``safeHistory, ``stableAuthority, ``issuesLease, ``modelCannotGrant,
-               ``fallbackOnlyOnUnknown, ``gradeFloor, ``gradeAuthority, ``outageStops] do
+               ``fallbackOnlyOnUnknown, ``gradeFloor, ``gradeAuthority, ``outageStops,
+               ``Pi.authorizedPaths] do
     for dependency in ← Lean.collectAxioms name do
       unless [``propext, ``Quot.sound].contains dependency do
         throwError "Unexpected axiom {dependency} in {name}"
@@ -390,6 +522,7 @@ def render : Verdict → String
 structure Batch where
   checks : List Check
   watches : List Watch
+  programs : List Pi.Program
   deriving FromJson
 
 end Factory
@@ -399,4 +532,5 @@ def main : IO Unit := do
   let text ← (← IO.getStdin).getLine
   let batch ← IO.ofExcept (Lean.Json.parse text >>= Lean.fromJson? (α := Factory.Batch))
   IO.println <| (Lean.toJson
-    (batch.checks.map (Factory.render ∘ Factory.check), batch.watches.map Factory.deadline)).compress
+    (batch.checks.map (Factory.render ∘ Factory.check), batch.watches.map Factory.deadline,
+     batch.programs.map (fun p => (List.range 4).map (Factory.Pi.authorized p)))).compress
