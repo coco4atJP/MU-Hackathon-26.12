@@ -1,5 +1,11 @@
 # Software RSI Factory
 
+> **審査員賞受賞ありがとうございます。**
+>
+> 武蔵野大学学部内ハッカソン（2026年12月）にて審査員賞をいただきました。このリポジトリはハッカソン提出時点の記録として読み取り専用で凍結します。継続開発は [coco4atJP/software-rsi-factory](https://github.com/coco4atJP/software-rsi-factory) で行います。
+>
+> ライセンスは [Apache-2.0](LICENSE) です。
+
 https://github.com/user-attachments/assets/6e5a68a3-1499-4add-924b-69b1e492f4ec
 
 [MP4を開く（30秒・音声あり）](launch-pv/out/software-rsi-factory-launch.mp4) · [制作・クレジット](launch-pv/README.md)
