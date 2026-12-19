@@ -74,7 +74,9 @@ fn render_processing_report(out: &mut String, report: Option<&board::ProcessingR
         "<section aria-labelledby=\"processing-report\" class=\"report\"><div class=\"sectionhead\"><h2 id=\"processing-report\">処理レポート</h2><span>最後に取り込んだ Run</span></div><div id=\"processing-report-body\">",
     );
     let Some(report) = report else {
-        out.push_str("<p class=\"report-empty\">まだ処理記録がありません</p></div></section>");
+        out.push_str(
+            "<p class=\"report-empty\">まだ処理記録がありません。PRを投げると処理記録が増えます。</p></div></section>",
+        );
         return;
     };
     let _ = write!(
@@ -1649,7 +1651,7 @@ mod tests {
         assert!(state["processing_report"].is_null());
         let html = render(&state, report.as_ref(), &core::demo()?, false, "");
         assert!(html.contains("処理レポート"));
-        assert!(html.contains("まだ処理記録がありません"));
+        assert!(html.contains("まだ処理記録がありません。PRを投げると処理記録が増えます。"));
         assert!(!html.contains("学んだルール"));
         assert!(html.contains("STATION INSPECTOR"));
         Ok(())

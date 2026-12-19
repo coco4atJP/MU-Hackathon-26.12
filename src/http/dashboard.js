@@ -434,7 +434,13 @@
     };
     body.replaceChildren();
     if (!report || typeof report !== "object") {
-      body.appendChild(make("p", "report-empty", "まだ処理記録がありません"));
+      body.appendChild(
+        make(
+          "p",
+          "report-empty",
+          "まだ処理記録がありません。PRを投げると処理記録が増えます。"
+        )
+      );
       return;
     }
 
