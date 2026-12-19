@@ -204,6 +204,7 @@ enum Action {
         #[arg(long, requires = "decision_config")]
         decision_signal_map: Option<PathBuf>,
     },
+    /// Start the read-only local dashboard showing triage queue, Swarm board, processing report, cycle status, and RSI replay.
     Dashboard {
         #[arg(long, default_value_t = 8787)]
         port: u16,

@@ -152,3 +152,14 @@ fn pilot_runs_separate_workers_retries_and_recovers_a_verified_receipt() {
     assert_eq!(r["local_merge"], recovered["local_merge"]);
     assert_eq!(r["order"], recovered["order"]);
 }
+
+#[test]
+fn dashboard_cli_help_describes_displayed_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = factory(dir.path(), &["dashboard", "--help"], None);
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("triage queue"));
+    assert!(help.contains("processing report"));
+    assert!(help.contains("RSI replay"));
+}
