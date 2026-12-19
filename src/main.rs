@@ -486,11 +486,18 @@ fn run(cli: Cli) -> Result<Option<Value>> {
 }
 
 fn main() -> std::process::ExitCode {
-    let result = run(Cli::parse()).and_then(|v| {
+    let cli = Cli::parse();
+    let show_demo_hint = matches!(cli.command, Action::Demo);
+    let result = run(cli).and_then(|v| {
         if let Some(value) = v {
             let mut out = io::stdout().lock();
             serde_json::to_writer_pretty(&mut out, &value)?;
             writeln!(out)?;
+        }
+        if show_demo_hint {
+            eprintln!(
+                "次のアクション: `cargo run --locked -- dashboard` を起動して http://127.0.0.1:8787/ を開いてください。"
+            );
         }
         Ok(())
     });
