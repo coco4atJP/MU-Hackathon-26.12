@@ -11,6 +11,15 @@
 
 触る境界が重なるときだけ、先に入出力を合わせます。PRには確認した結果と、通していない経路が分かれば十分です。
 
+## ブランチ命名例
+
+`main` へ直接 push せず、変更の種類ごとに短い英語スラッグで独立ブランチを切ります。
+
+- `feature/<topic>` — 機能追加・UI改善（例: `feature/empty-state-hint`）
+- `docs/<topic>` — ドキュメントの追記・整理（例: `docs/demo-operation`）
+- `test/<topic>` — 回帰テスト・境界テストの追加（例: `test/board-details-fallback`）
+- `fix/<topic>` — 不具合修正（例: `fix/tailscale-lan-scope`）
+
 ## ローカルとCIで確認
 
 ```sh
